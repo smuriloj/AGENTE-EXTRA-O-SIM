@@ -1,11 +1,11 @@
 {
-    "name": "lead_activator",
-    "short_name": "lead_activator",
+    "name": "extrator cnc",
+    "short_name": "extrator cnc",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",
     "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "description": "Agente de IA para ativacao inteligente de leads",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

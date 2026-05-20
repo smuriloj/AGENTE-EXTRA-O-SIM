@@ -21,7 +21,7 @@ class LeadActivatorApp extends StatelessWidget {
     return ChangeNotifierProvider(
       create: (_) => AgentProvider(),
       child: MaterialApp(
-        title: 'Lead Activator',
+        title: 'Extrator CNC',
         debugShowCheckedModeBanner: false,
         theme: AppTheme.darkTheme,
         home: const MainShell(),
