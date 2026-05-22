@@ -4,23 +4,21 @@
 =============================================================================
   Execute este arquivo para iniciar o agente de ativacao de leads.
   
-  USO:
-  ====
+  USO (Windows):
+  ==============
   cd agent_python
   python run_agent.py
   
-  OU com variaveis de ambiente:
-  OPENAI_API_KEY=sk-... python run_agent.py
-  
-  OU com arquivo .env:
-  (crie .env na pasta agent_python com as variaveis)
+  OU duplo-clique no setup_windows.bat (primeira vez)
+  OU duplo-clique no iniciar.bat (execucoes seguintes)
   
   PRE-REQUISITOS:
   ===============
-  1. pip install -r requirements.txt
-  2. playwright install chromium
-  3. Configurar OPENAI_API_KEY
-  4. Ter o arquivo BALDES.xlsx no caminho correto
+  1. Python 3.11+ instalado
+  2. pip install -r requirements.txt
+  3. playwright install chromium
+  4. Configurar .env com API key e credenciais
+  5. Ter o arquivo BALDES.xlsx no caminho correto
 =============================================================================
 """
 
@@ -31,22 +29,37 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-# Garantir que o diretorio de logs existe ANTES de configurar logging
-Path("agent_python/logs").mkdir(parents=True, exist_ok=True)
-Path("agent_python/screenshots").mkdir(parents=True, exist_ok=True)
+# =============================================================================
+# RESOLVER DIRETORIO BASE (funciona de qualquer lugar)
+# =============================================================================
+# BASE_DIR = pasta onde run_agent.py esta (agent_python/)
+BASE_DIR = Path(__file__).resolve().parent
+
+# Garantir que estamos no diretorio correto para imports
+os.chdir(BASE_DIR)
+sys.path.insert(0, str(BASE_DIR))
+
+# Criar diretorios necessarios
+LOGS_DIR = BASE_DIR / "logs"
+SCREENSHOTS_DIR = BASE_DIR / "screenshots"
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Carregar .env se existir
 try:
     from dotenv import load_dotenv
-    env_path = Path("agent_python/.env")
+    env_path = BASE_DIR / ".env"
     if env_path.exists():
         load_dotenv(env_path)
-    elif Path(".env").exists():
-        load_dotenv()
+    else:
+        # Tentar .env no diretorio de execucao
+        if Path(".env").exists():
+            load_dotenv()
 except ImportError:
     pass  # python-dotenv nao instalado, usar variaveis de ambiente
 
-# Configurar logging
+# Configurar logging (agora com paths absolutos)
+log_filename = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -54,7 +67,7 @@ logging.basicConfig(
     handlers=[
         logging.StreamHandler(sys.stdout),
         logging.FileHandler(
-            f"agent_python/logs/session_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log",
+            str(LOGS_DIR / log_filename),
             mode="w",
             encoding="utf-8",
         ),
@@ -86,7 +99,7 @@ CONFIG = {
     ),
     
     # Balde a processar
-    "balde_nivel_1": os.environ.get("BALDE_NIVEL_1", "Crédito na Conta"),
+    "balde_nivel_1": os.environ.get("BALDE_NIVEL_1", "Credito na Conta"),
     "balde_nivel_2": os.environ.get("BALDE_NIVEL_2", "CNC Novo"),
     
     # Limites
@@ -97,8 +110,8 @@ CONFIG = {
     "headless": os.environ.get("HEADLESS", "false").lower() == "true",
     "slow_mo": int(os.environ.get("SLOW_MO", "50")),
     
-    # Screenshots
-    "screenshot_dir": "agent_python/screenshots",
+    # Screenshots (path absoluto)
+    "screenshot_dir": str(SCREENSHOTS_DIR),
     
     # Modo
     "mode": os.environ.get("AGENT_MODE", "supervised"),
@@ -107,51 +120,123 @@ CONFIG = {
 
 def print_banner():
     """Exibe banner de inicio"""
-    banner = """
-╔══════════════════════════════════════════════════════════════╗
-║                                                              ║
-║   ███████╗██╗  ██╗████████╗██████╗  █████╗ ████████╗ ██████╗ ║
-║   ██╔════╝╚██╗██╔╝╚══██╔══╝██╔══██╗██╔══██╗╚══██╔══╝██╔═══╝ ║
-║   █████╗   ╚███╔╝    ██║   ██████╔╝███████║   ██║   ██║     ║
-║   ██╔══╝   ██╔██╗    ██║   ██╔══██╗██╔══██║   ██║   ██║     ║
-║   ███████╗██╔╝ ██╗   ██║   ██║  ██║██║  ██║   ██║   ╚██████╗║
-║   ╚══════╝╚═╝  ╚═╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝    ╚═════╝║
-║                                                              ║
-║          EXTRATOR CNC - Agente de Ativacao de Leads          ║
-║          Portal BMG (portalfranqueado.help.com.br)           ║
-║                                                              ║
-╚══════════════════════════════════════════════════════════════╝
+    banner = r"""
+ ╔══════════════════════════════════════════════════════════════╗
+ ║                                                              ║
+ ║   ███████╗██╗  ██╗████████╗██████╗  █████╗ ████████╗ ██████╗ ║
+ ║   ██╔════╝╚██╗██╔╝╚══██╔══╝██╔══██╗██╔══██╗╚══██╔══╝██╔═══╝ ║
+ ║   █████╗   ╚███╔╝    ██║   ██████╔╝███████║   ██║   ██║     ║
+ ║   ██╔══╝   ██╔██╗    ██║   ██╔══██╗██╔══██║   ██║   ██║     ║
+ ║   ███████╗██╔╝ ██╗   ██║   ██║  ██║██║  ██║   ██║   ╚██████╗║
+ ║   ╚══════╝╚═╝  ╚═╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝    ╚═════╝║
+ ║                                                              ║
+ ║          EXTRATOR CNC - Agente de Ativacao de Leads          ║
+ ║          Portal BMG (portalfranqueado.help.com.br)           ║
+ ║          v2.0 - Producao com GPT-4o Vision                   ║
+ ║                                                              ║
+ ╚══════════════════════════════════════════════════════════════╝
 """
     print(banner)
+
+
+def check_prerequisites():
+    """Verifica pre-requisitos antes de iniciar"""
+    errors = []
+    warnings = []
+    
+    # 1. Verificar Python version
+    if sys.version_info < (3, 10):
+        errors.append(
+            f"Python 3.10+ necessario (atual: {sys.version_info.major}.{sys.version_info.minor})"
+        )
+    
+    # 2. Verificar dependencias
+    missing_deps = []
+    try:
+        import playwright
+    except ImportError:
+        missing_deps.append("playwright")
+    
+    try:
+        import openpyxl
+    except ImportError:
+        missing_deps.append("openpyxl")
+    
+    try:
+        import openai
+    except ImportError:
+        missing_deps.append("openai")
+    
+    if missing_deps:
+        errors.append(
+            f"Dependencias faltando: {', '.join(missing_deps)}\n"
+            f"   Execute: pip install -r requirements.txt"
+        )
+    
+    # 3. Verificar API key
+    if not CONFIG["openai_api_key"]:
+        warnings.append(
+            "OPENAI_API_KEY nao configurada! "
+            "O agente funcionara sem Vision API (modo degradado)."
+        )
+    
+    # 4. Verificar Excel
+    if not os.path.exists(CONFIG["baldes_path"]):
+        warnings.append(
+            f"BALDES.xlsx nao encontrado em: {CONFIG['baldes_path']}\n"
+            f"   O agente criara um novo arquivo automaticamente."
+        )
+    
+    # 5. Verificar .env
+    if not (BASE_DIR / ".env").exists():
+        warnings.append(
+            "Arquivo .env nao encontrado.\n"
+            "   Copie .env.example para .env e configure suas credenciais."
+        )
+    
+    # Exibir resultados
+    if errors:
+        print("\n" + "=" * 60)
+        print("  ERROS CRITICOS - Corrija antes de continuar:")
+        print("=" * 60)
+        for i, err in enumerate(errors, 1):
+            print(f"  {i}. {err}")
+        print("=" * 60 + "\n")
+        return False
+    
+    if warnings:
+        print("\n  AVISOS:")
+        for w in warnings:
+            logger.warning(f"  {w}")
+    
+    return True
 
 
 async def main():
     """Funcao principal - executa o agente"""
     print_banner()
     
+    # Verificar pre-requisitos
+    if not check_prerequisites():
+        sys.exit(1)
+    
     logger.info(f"Inicio: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
+    logger.info(f"Diretorio: {BASE_DIR}")
     logger.info(f"Modo: {CONFIG['mode']}")
     logger.info(f"Balde: {CONFIG['balde_nivel_1']} -> {CONFIG['balde_nivel_2']}")
     logger.info(f"Max clientes: {CONFIG['max_clients']}")
     logger.info(f"Headless: {CONFIG['headless']}")
     logger.info(f"Sessao max: {CONFIG['max_session_minutes']} min")
+    logger.info(f"Screenshots: {CONFIG['screenshot_dir']}")
+    logger.info(f"Logs: {LOGS_DIR}")
 
     # Validar OpenAI API key
     has_api_key = bool(CONFIG["openai_api_key"])
-    if not has_api_key:
-        logger.warning(
-            "⚠ OPENAI_API_KEY nao configurada! "
-            "O agente funcionara sem Vision API (modo degradado)."
-        )
-        logger.warning("Configure: export OPENAI_API_KEY='sk-...'")
-    else:
+    if has_api_key:
         logger.info(f"OpenAI API key: ...{CONFIG['openai_api_key'][-8:]}")
-
+    
     # Validar caminho do Excel
     baldes_path = CONFIG["baldes_path"]
-    if not os.path.exists(baldes_path):
-        logger.warning(f"⚠ BALDES.xlsx nao encontrado em: {baldes_path}")
-        logger.info("O agente criara um novo arquivo automaticamente.")
 
     try:
         # =====================================================
@@ -180,7 +265,10 @@ async def main():
         # =====================================================
         # INICIALIZAR VISION MODULE
         # =====================================================
-        vision = VisionModule(api_key=CONFIG["openai_api_key"])
+        vision = VisionModule(
+            api_key=CONFIG["openai_api_key"],
+            screenshot_dir=str(SCREENSHOTS_DIR),
+        )
 
         # =====================================================
         # INICIALIZAR RULE ENGINE
@@ -209,7 +297,7 @@ async def main():
         # =====================================================
         logger.info("Iniciando navegador Chrome...")
         async with async_playwright() as p:
-            # Lancar Chrome
+            # Lancar Chrome (nao headless para reCAPTCHA v3)
             browser = await p.chromium.launch(
                 headless=CONFIG["headless"],
                 slow_mo=CONFIG["slow_mo"],
@@ -225,7 +313,7 @@ async def main():
             await context.add_init_script(anti.get_init_script())
 
             page = await context.new_page()
-            logger.info("Navegador iniciado com anti-deteccao")
+            logger.info("Navegador iniciado com anti-deteccao ativada")
 
             # =====================================================
             # CRIAR EXECUTOR DE FLUXO
@@ -282,11 +370,15 @@ async def main():
         logger.error("Depois: playwright install chromium")
         sys.exit(1)
     except KeyboardInterrupt:
-        logger.info("\n⚠ Agente interrompido pelo usuario (Ctrl+C)")
+        logger.info("\nAgente interrompido pelo usuario (Ctrl+C)")
     except Exception as e:
         logger.critical(f"Erro fatal: {e}", exc_info=True)
         sys.exit(1)
 
 
 if __name__ == "__main__":
+    # Windows: usar WindowsSelectorEventLoopPolicy para evitar warnings
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    
     asyncio.run(main())

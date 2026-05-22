@@ -230,10 +230,14 @@ class VisionModule:
     - Sem API key: modo degradado (logs warning, retorna defaults)
     """
 
-    def __init__(self, api_key: Optional[str] = None, model: str = "gpt-4o"):
+    def __init__(self, api_key: Optional[str] = None, model: str = "gpt-4o", screenshot_dir: Optional[str] = None):
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
         self.model = model
-        self.screenshot_dir = Path("agent_python/screenshots")
+        # screenshot_dir: usar parametro, ou fallback para screenshots/ no diretorio atual
+        if screenshot_dir:
+            self.screenshot_dir = Path(screenshot_dir)
+        else:
+            self.screenshot_dir = Path("screenshots")
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
         self._client = None
         self._call_count = 0

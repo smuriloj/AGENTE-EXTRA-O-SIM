@@ -1,0 +1,16 @@
+# Ambiente
+.env
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs e screenshots (gerados em runtime)
+logs/
+screenshots/
+
+# Editor
+.vscode/
+.idea/
+
+# Backups do Excel
+BALDES_backup_*.xlsx
