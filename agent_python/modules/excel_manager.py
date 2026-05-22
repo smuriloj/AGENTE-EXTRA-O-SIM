@@ -159,6 +159,12 @@ class ExcelManager:
 
     def _create_new_file(self):
         """Cria arquivo BALDES.xlsx novo com headers"""
+        # Garantir que o diretorio pai existe
+        parent_dir = os.path.dirname(self.file_path)
+        if parent_dir and not os.path.exists(parent_dir):
+            os.makedirs(parent_dir, exist_ok=True)
+            logger.info(f"Diretorio criado: {parent_dir}")
+
         self.wb = openpyxl.Workbook()
         self.ws = self.wb.active
         self.ws.title = self.sheet_name
