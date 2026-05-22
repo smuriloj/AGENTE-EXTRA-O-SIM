@@ -264,45 +264,129 @@ class BMGFlowExecutor:
             await self._human_delay(800, 1500)
 
             # 1.8 Clicar Entrar
+            # O CAS BMG faz SHA-256 da senha no evento submit do form.
+            # O form tem: #rawpassword (campo visivel) + #password (hidden, recebe hash)
+            # O JS do CAS intercepta submit, faz hash, e chama HTMLFormElement.prototype.submit
             logger.info("Clicando 'Entrar'...")
+            
+            # Guardar URL antes do click
+            url_before = self.page.url
+            
+            # Mover mouse humanamente ate o botao antes de clicar
             if self.anti:
-                await self.anti.human_click_element(self.page, "input[name='submit']")
-            else:
-                await self.page.click("input[name='submit']")
+                try:
+                    btn = await self.page.query_selector("input[name='submit']")
+                    if btn:
+                        box = await btn.bounding_box()
+                        if box:
+                            import random as _rnd
+                            tx = box["x"] + _rnd.uniform(box["width"]*0.3, box["width"]*0.7)
+                            ty = box["y"] + _rnd.uniform(box["height"]*0.3, box["height"]*0.7)
+                            await self.anti.move_mouse_to(self.page, int(tx), int(ty))
+                            await asyncio.sleep(_rnd.uniform(0.1, 0.3))
+                except Exception:
+                    pass
+            
+            # Estrategia principal: Click nativo Playwright no botao submit
+            # Isso dispara o event listener JS do CAS que faz o SHA-256
+            submit_ok = False
+            try:
+                await self.page.click("input[name='submit']", timeout=5000)
+                logger.info("  Click Playwright no botao submit")
+                submit_ok = True
+            except Exception as e1:
+                logger.warning(f"  Click submit falhou: {e1}")
+            
+            # Aguardar 3s para JS processar (hash + reCAPTCHA)
+            await asyncio.sleep(3)
+            
+            # Se URL nao mudou, tentar alternativas
+            if self.page.url == url_before:
+                logger.warning("  URL nao mudou - tentando Enter no campo senha...")
+                try:
+                    # Focar no campo de senha e pressionar Enter
+                    # Isso tambem dispara o evento submit do form
+                    await self.page.focus("#rawpassword")
+                    await asyncio.sleep(0.3)
+                    await self.page.keyboard.press("Enter")
+                    logger.info("  Enter pressionado no campo senha")
+                except Exception as e2:
+                    logger.warning(f"  Enter falhou: {e2}")
+                
+                await asyncio.sleep(3)
+            
+            # Se AINDA nao mudou, forcar submit via JS
+            if self.page.url == url_before:
+                logger.warning("  Ainda na mesma URL - forcando submit via JS...")
+                try:
+                    result = await self.page.evaluate("""
+                        () => {
+                            try {
+                                // Simular o que o JS do CAS faz
+                                const raw = document.getElementById('rawpassword');
+                                const hidden = document.getElementById('password');
+                                const form = document.getElementById('fm1');
+                                
+                                if (raw && hidden && form) {
+                                    // Copiar senha pro hidden (CAS faz SHA-256, mas vamos tentar plain primeiro)
+                                    hidden.value = raw.value;
+                                    
+                                    // Tentar disparar o submit event (que ativa o hash JS do CAS)
+                                    const submitEvent = new Event('submit', {bubbles: true, cancelable: true});
+                                    form.dispatchEvent(submitEvent);
+                                    
+                                    return 'submit_dispatched';
+                                }
+                                return 'elements_not_found';
+                            } catch(e) {
+                                return 'error: ' + e.message;
+                            }
+                        }
+                    """)
+                    logger.info(f"  JS submit result: {result}")
+                except Exception as e3:
+                    logger.error(f"  JS submit falhou: {e3}")
+                
+                await asyncio.sleep(3)
 
             # 1.9 Aguardar cadeia de redirects do CAS
             # CAS faz: cas/login -> cas/login (POST) -> ticket -> dnabmg.help.com.br
-            # Precisamos esperar ate a URL final chegar
             logger.info("Aguardando redirecionamentos CAS...")
             login_success = False
-            for attempt in range(30):  # 30 x 1s = 30s max
+            for attempt in range(20):  # 20 x 1s = 20s max
                 await asyncio.sleep(1)
                 current_url = self.page.url
-                logger.info(f"  URL ({attempt+1}s): {current_url[:80]}...")
+                
+                # Pegar titulo da pagina para diagnostico
+                try:
+                    title = await self.page.title()
+                except Exception:
+                    title = "?"
+                
+                logger.info(f"  [{attempt+1}s] URL={current_url[:70]}  title={title[:40]}")
                 
                 # Sucesso: chegou no portal BMG
                 if "dnabmg.help.com.br" in current_url and "cas/login" not in current_url:
                     login_success = True
                     break
                 
-                # Ainda no CAS mas sem erro = redirect em andamento
+                # Sucesso alternativo: titulo mudou para algo do portal
+                if title and any(x in title.lower() for x in ["atendimento", "dashboard", "dna bmg", "home"]):
+                    login_success = True
+                    break
+                
+                # Ainda no CAS - verificar erro
                 if "cas/login" in current_url:
-                    # Verificar se ha mensagem de erro na pagina
                     try:
                         error_el = await self.page.query_selector("#erros > #msg")
                         if error_el:
                             error_text = await error_el.text_content()
                             if error_text and error_text.strip():
-                                logger.error(f"Erro de login CAS: {error_text}")
+                                logger.error(f"Erro CAS: {error_text}")
                                 await self._take_screenshot("login_cas_error")
                                 return False
                     except Exception:
                         pass
-                    # Sem erro = aguardando redirect, continuar
-                    continue
-                
-                # URL diferente (intermediaria) = redirect em progresso
-                continue
 
             if login_success:
                 logger.info("LOGIN BEM-SUCEDIDO!")
