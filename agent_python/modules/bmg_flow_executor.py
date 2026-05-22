@@ -923,6 +923,13 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             await self._human_delay(500, 1000)
 
+            # 3.0.5 FECHAR POPUPS antes de interagir com baldes
+            # Popups (ex: 'Atencao: prova de vida') podem aparecer a qualquer momento
+            popups = await self._close_all_popups()
+            if popups > 0:
+                logger.info(f"  {popups} popup(s) fechado(s) antes de selecionar balde")
+                await asyncio.sleep(1)
+
             # 3.1 Primeiro, precisamos encontrar e clicar no MENU "Atendimento"
             # O portal BMG tem um menu horizontal: Home | Principal | Indicadores | ... | Atendimento
             # Precisamos clicar em "Atendimento" para expandir a tela de baldes
@@ -1203,6 +1210,9 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             logger.info(f"  Popup detectado (tentativa {attempt + 1})")
             
+            # Screenshot para diagnostico
+            await self._take_screenshot(f"popup_detected_{attempt + 1}")
+            
             # Estrategia 1: Tentar fechar com seletores conhecidos
             closed = await self._try_close_popup_selectors()
             
@@ -1211,57 +1221,132 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 closed = await self._try_close_popup_intelligent()
             
             if not closed:
-                # Estrategia 3: Clicar fora do modal
+                # Estrategia 3: Buscar QUALQUER botao visivel dentro de modal via JS
+                logger.info("  Tentando JS para encontrar botao dentro do modal...")
+                closed = await self._try_close_popup_js()
+            
+            if not closed:
+                # Estrategia 4: Clicar fora do modal
                 logger.info("  Tentando clicar fora do modal...")
                 await self.page.click("body", position={"x": 10, "y": 10})
                 await asyncio.sleep(0.5)
             
             popups_closed += 1
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1)  # Esperar animacao do modal fechar
         
         return popups_closed
 
     async def _detect_popup(self) -> bool:
-        """Detecta se ha popup/modal visivel"""
+        """Detecta se ha popup/modal visivel.
+        
+        TIPOS DE POPUP BMG:
+        - 'Atencao: Cliente nao realizou a prova de vida' → botao OK
+        - 'Script de Atendimento' → botao Fechar
+        - 'Cliente vulneravel' → botao Fechar
+        - 'Finalizar Atendimento' → botao Confirmar
+        - 'Beneficios' modal → botao Fechar
+        - 'Sr.(a) precisa...' → botao Fechar/OK
+        """
+        # 1. Verificar por seletores de modal
         popup_selectors = [
             ".modal.show", ".modal[style*='display: block']",
             ".modal-content", "[role='dialog']",
+            ".swal2-container", ".swal2-popup",         # SweetAlert2 (usado por muitos portais)
+            ".bootbox.modal",                           # Bootbox modals
+            ".ui-dialog",                               # jQuery UI dialog
         ]
         
         for sel in popup_selectors:
             try:
                 element = await self.page.query_selector(sel)
                 if element and await element.is_visible():
+                    logger.info(f"  Popup detectado via seletor: {sel}")
                     return True
             except Exception:
                 continue
         
-        # Verificar textos de popup BMG
+        # 2. Verificar textos de popup BMG (mais abrangente)
         try:
             page_text = await self._get_page_text()
+            page_lower = page_text.lower()
             popup_texts = [
-                "Atenção", "cliente vulnerável", "Sr.(a) precisa",
-                "script de atendimento", "Finalizar Atendimento",
+                "atenção", "atencao",                   # Popup generico de atencao
+                "prova de vida",                         # Popup biometria/prova de vida
+                "cliente vulnerável", "cliente vulneravel",
+                "sr.(a) precisa", "sr(a) precisa",
+                "script de atendimento",
+                "finalizar atendimento",
+                "benefício bloqueado", "beneficio bloqueado",
+                "operação não permitida", "operacao nao permitida",
             ]
             for text in popup_texts:
-                if text.lower() in page_text.lower():
-                    fechar = await self.page.query_selector("button:has-text('Fechar')")
-                    if fechar and await fechar.is_visible():
-                        return True
+                if text in page_lower:
+                    # Confirmar que ha um botao de acao visivel (OK, Fechar, Confirmar)
+                    action_btns = [
+                        "button:has-text('OK')", "button:has-text('Ok')",
+                        "button:has-text('Fechar')", "button:has-text('Confirmar')",
+                        ".swal2-confirm", ".bootbox-accept",
+                    ]
+                    for btn_sel in action_btns:
+                        try:
+                            btn = await self.page.query_selector(btn_sel)
+                            if btn and await btn.is_visible():
+                                logger.info(f"  Popup detectado via texto '{text}' + botao '{btn_sel}'")
+                                return True
+                        except Exception:
+                            continue
+                    # Mesmo sem botao visivel, se texto aparece com modal = popup
+                    for modal_sel in [".modal.show", ".modal-content", "[role='dialog']"]:
+                        try:
+                            modal = await self.page.query_selector(modal_sel)
+                            if modal and await modal.is_visible():
+                                logger.info(f"  Popup detectado via texto '{text}' + modal '{modal_sel}'")
+                                return True
+                        except Exception:
+                            continue
         except Exception:
             pass
         
         return False
 
     async def _try_close_popup_selectors(self) -> bool:
-        """Tenta fechar popup com seletores conhecidos"""
+        """Tenta fechar popup com seletores conhecidos.
+        
+        ORDEM DE PRIORIDADE:
+        1. Botoes 'OK' (popup 'Atencao: prova de vida' do BMG)
+        2. Botoes 'Fechar' (popups 'Script de Atendimento', 'Cliente vulneravel')
+        3. Botoes 'Confirmar' (popup 'Finalizar Atendimento')
+        4. Botoes de fechar genericos (X, close, aria-label)
+        5. SweetAlert2 / Bootbox buttons
+        """
         close_selectors = [
+            # === OK buttons (PRIORIDADE MAXIMA - popup 'Atencao') ===
+            "button:has-text('OK')",
+            "button:has-text('Ok')",
+            "button:has-text('ok')",
+            ".modal button:has-text('OK')",
+            ".modal-footer button:has-text('OK')",
+            ".swal2-confirm",                          # SweetAlert2 confirm
+            ".bootbox-accept",                          # Bootbox accept
+            "input[value='OK']",
+            "input[value='Ok']",
+            # === Fechar buttons ===
             "button:has-text('Fechar')",
             ".modal button:has-text('Fechar')",
             ".modal-footer button:has-text('Fechar')",
+            # === Confirmar buttons ===
+            "button:has-text('Confirmar')",
+            ".modal button:has-text('Confirmar')",
+            ".modal-footer button:has-text('Confirmar')",
+            # === Generic close buttons ===
             "button.close", ".close",
             "[aria-label='Close']",
             ".modal-header .close",
+            ".modal-header button.close",
+            # === Fallback - qualquer botao visivel dentro do modal ===
+            ".modal-footer button.btn-primary",
+            ".modal-footer button.btn-warning",
+            ".modal-footer button.btn-default",
         ]
         
         for sel in close_selectors:
@@ -1278,6 +1363,83 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 continue
         
         return False
+
+    async def _try_close_popup_js(self) -> bool:
+        """Busca e clica em QUALQUER botao de acao dentro de modal via JS.
+        
+        Fallback quando seletores Playwright nao encontram o botao.
+        Busca botoes com texto OK/Fechar/Confirmar/Cancelar dentro de
+        elementos de modal visiveis.
+        """
+        try:
+            result = await self.page.evaluate("""
+                () => {
+                    // Textos de botao que fecham popups (ordem de prioridade)
+                    const closeTexts = ['ok', 'fechar', 'confirmar', 'cancelar', 'close', 'entendi'];
+                    
+                    // Buscar em contextos de modal
+                    const modalContexts = [
+                        ...document.querySelectorAll('.modal.show, .modal[style*="display: block"], [role="dialog"], .swal2-container, .bootbox, .ui-dialog'),
+                        document.body  // Fallback: qualquer botao visivel
+                    ];
+                    
+                    for (const ctx of modalContexts) {
+                        if (!ctx) continue;
+                        
+                        // Buscar todos os botoes dentro do contexto
+                        const buttons = ctx.querySelectorAll('button, input[type="button"], input[type="submit"], a.btn, .btn');
+                        
+                        for (const btn of buttons) {
+                            const text = (btn.textContent || btn.value || '').trim().toLowerCase();
+                            if (!text) continue;
+                            
+                            // Verificar se o texto do botao corresponde a um texto de fechar
+                            const isCloseBtn = closeTexts.some(ct => text === ct || text.includes(ct));
+                            if (!isCloseBtn) continue;
+                            
+                            // Verificar visibilidade
+                            const rect = btn.getBoundingClientRect();
+                            if (rect.width <= 0 || rect.height <= 0) continue;
+                            if (rect.y <= 0 || rect.y >= window.innerHeight) continue;
+                            
+                            // Verificar se nao esta escondido
+                            const style = window.getComputedStyle(btn);
+                            if (style.display === 'none' || style.visibility === 'hidden') continue;
+                            
+                            return {
+                                found: true,
+                                x: Math.round(rect.x + rect.width / 2),
+                                y: Math.round(rect.y + rect.height / 2),
+                                text: (btn.textContent || btn.value || '').trim().substring(0, 30),
+                                tag: btn.tagName.toLowerCase(),
+                                inModal: ctx !== document.body,
+                            };
+                        }
+                    }
+                    return { found: false };
+                }
+            """)
+            
+            if result and result.get("found"):
+                x, y = result["x"], result["y"]
+                logger.info(
+                    f"  JS popup: encontrou botao '{result['text']}' "
+                    f"tag={result['tag']} em ({x},{y}) "
+                    f"inModal={result.get('inModal', '?')}"
+                )
+                if self.anti:
+                    await self.anti.human_click(self.page, x, y)
+                else:
+                    await self.page.mouse.click(x, y)
+                logger.info(f"  Popup fechado via JS: '{result['text']}'")
+                return True
+            else:
+                logger.info("  JS popup: nenhum botao de fechar encontrado")
+                return False
+                
+        except Exception as e:
+            logger.warning(f"  JS popup busca falhou: {e}")
+            return False
 
     async def _try_close_popup_intelligent(self) -> bool:
         """Usa Vision + Rules para fechar popup desconhecido"""
@@ -1647,6 +1809,12 @@ Retorne JSON:
             # FASE 2: Pular biometria
             await self.skip_biometric()
 
+            # FASE 2.5: Fechar popups pos-login/biometria
+            logger.info("Verificando popups pos-login...")
+            popups_pre = await self._close_all_popups()
+            if popups_pre > 0:
+                logger.info(f"  {popups_pre} popup(s) fechado(s) pos-login")
+
             # FASE 3: Selecionar balde
             if not await self.select_balde(nivel_1, nivel_2):
                 return {"error": "Falha ao selecionar balde", "results": []}
@@ -1664,6 +1832,12 @@ Retorne JSON:
                     if not await self._recovery_full(nivel_1, nivel_2):
                         logger.critical("Recovery de sessao falhou!")
                         break
+
+                # Fechar popups antes de cada cliente
+                pre_popups = await self._close_all_popups()
+                if pre_popups > 0:
+                    logger.info(f"  {pre_popups} popup(s) fechado(s) antes do cliente {client_num}")
+                    await asyncio.sleep(1)
 
                 # Processar cliente
                 result = await self.process_current_client()
