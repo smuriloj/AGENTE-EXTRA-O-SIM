@@ -513,7 +513,8 @@ class BMGFlowExecutor:
                             else:
                                 await element.click()
                             logger.info("  >>> PULAR CLICADO COM SUCESSO!")
-                            await asyncio.sleep(3)
+                            # Esperar navegacao pos-biometria
+                            await self._wait_for_portal_ready()
                             await self._take_screenshot("biometric_skipped")
                             return True
                 except Exception:
@@ -560,7 +561,7 @@ class BMGFlowExecutor:
                     else:
                         await self.page.mouse.click(x, y)
                     logger.info("  >>> PULAR CLICADO VIA JS COM SUCESSO!")
-                    await asyncio.sleep(3)
+                    await self._wait_for_portal_ready()
                     await self._take_screenshot("biometric_skipped_js")
                     return True
                 else:
@@ -573,7 +574,7 @@ class BMGFlowExecutor:
             vision_result = await self._vision_find_and_click("Pular")
             if vision_result:
                 logger.info("  >>> PULAR CLICADO VIA VISION!")
-                await asyncio.sleep(3)
+                await self._wait_for_portal_ready()
                 await self._take_screenshot("biometric_skipped_vision")
                 return True
             
@@ -591,74 +592,293 @@ class BMGFlowExecutor:
             return False
 
     # =========================================================================
+    # ESPERAR PORTAL CARREGAR (pos-login / pos-biometria)
+    # =========================================================================
+
+    async def _wait_for_portal_ready(self, timeout_s: int = 30) -> bool:
+        """Espera o portal BMG carregar completamente apos login/biometria.
+        
+        Apos clicar 'Pular' na biometria, o portal pode:
+        - Fazer redirect para dnabmg.help.com.br
+        - Carregar tela de atendimento com balde de clientes
+        - Mostrar tela intermediaria de carregamento
+        
+        Este metodo espera ate a pagina estabilizar no estado correto.
+        """
+        logger.info("Aguardando portal carregar...")
+        
+        for attempt in range(timeout_s):
+            await asyncio.sleep(1)
+            
+            current_url = self.page.url
+            
+            # Verificar se chegou no portal
+            if "dnabmg.help.com.br" in current_url:
+                logger.info(f"  [{attempt+1}s] Portal detectado na URL: {current_url[:60]}")
+                # Esperar pagina estabilizar
+                try:
+                    await self.page.wait_for_load_state("networkidle", timeout=10000)
+                except Exception:
+                    pass
+                await asyncio.sleep(2)
+                logger.info("  Portal pronto!")
+                return True
+            
+            # Verificar texto da pagina
+            try:
+                page_text = await self.page.inner_text("body")
+                page_lower = page_text.lower()
+                
+                # Detectar tela de atendimento/dashboard
+                if any(x in page_lower for x in [
+                    "base de clientes", "atendimento",
+                    "crédito na conta", "credito na conta",
+                    "escolha uma base",
+                ]):
+                    logger.info(f"  [{attempt+1}s] Tela de portal detectada no texto")
+                    await asyncio.sleep(2)
+                    return True
+            except Exception:
+                pass
+            
+            # Log a cada 5s
+            if (attempt + 1) % 5 == 0:
+                logger.info(f"  [{attempt+1}s] Aguardando portal... URL={current_url[:50]}")
+        
+        logger.warning(f"Portal nao carregou em {timeout_s}s")
+        await self._take_screenshot("portal_not_ready")
+        return False
+
+    # =========================================================================
     # FASE 3: SELECIONAR BALDE
     # =========================================================================
 
     async def select_balde(self, nivel_1: str, nivel_2: str) -> bool:
-        """Seleciona balde no menu lateral"""
+        """Seleciona balde no menu lateral.
+        
+        O portal BMG exibe uma tela com tabela de 'baldes' (categorias)
+        que o usuario precisa expandir e selecionar.
+        """
         logger.info("=" * 60)
         logger.info(f"FASE 3: SELECIONAR BALDE: {nivel_1} -> {nivel_2}")
         logger.info("=" * 60)
 
         try:
-            # Esperar tela de Atendimento
-            await self.page.wait_for_selector("text=Atendimento", timeout=10000)
-            logger.info("Tela de Atendimento detectada")
-            await self._human_delay(300, 700)
+            # Screenshot para debug antes de comecar
+            await self._take_screenshot("balde_before")
+            
+            # Diagnostico: log URL + texto parcial da pagina
+            current_url = self.page.url
+            logger.info(f"  URL atual: {current_url[:80]}")
+            
+            try:
+                page_text = await self._get_page_text()
+                # Pegar primeiros 300 chars para diagnostico
+                snippet = page_text[:300].replace('\n', ' ').strip()
+                logger.info(f"  Texto pagina (inicio): {snippet[:150]}...")
+            except Exception:
+                page_text = ""
+            
+            # Se ainda nao esta no portal, esperar
+            if "dnabmg.help.com.br" not in current_url:
+                logger.info("  Ainda nao esta no portal - aguardando redirect...")
+                portal_ok = await self._wait_for_portal_ready(timeout_s=20)
+                if not portal_ok:
+                    logger.error("  Portal nao carregou - tentando navegar diretamente")
+                    try:
+                        await self.page.goto(
+                            "https://dnabmg.help.com.br",
+                            wait_until="networkidle",
+                            timeout=15000,
+                        )
+                        await asyncio.sleep(3)
+                    except Exception as e:
+                        logger.error(f"  Navegacao direta falhou: {e}")
+            
+            # Esperar qualquer elemento da tela de atendimento (mais robusto)
+            logger.info("Esperando tela de atendimento...")
+            atendimento_ready = False
+            
+            for wait_attempt in range(15):  # 15s max
+                try:
+                    page_text = await self._get_page_text()
+                    page_lower = page_text.lower()
+                    
+                    # Verificar se a tela de atendimento/baldes esta visivel
+                    if any(x in page_lower for x in [
+                        "base de clientes", "atendimento",
+                        nivel_1.lower(), "escolha uma base",
+                        "crédito na conta", "credito na conta",
+                    ]):
+                        logger.info(f"  Tela de atendimento detectada (tentativa {wait_attempt+1})")
+                        atendimento_ready = True
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(1)
+            
+            if not atendimento_ready:
+                logger.warning("Tela de atendimento nao detectada por texto")
+                logger.info("  Tentando prosseguir mesmo assim...")
+                await self._take_screenshot("balde_atendimento_not_found")
+            
+            await self._human_delay(500, 1000)
 
             # 3.1 Clicar no balde nivel 1
             logger.info(f"Clicando no balde: '{nivel_1}'")
             balde_clicked = False
             
+            # Tentar seletores variados
             balde_selectors = [
-                f"text='{nivel_1}'",
                 f"td:has-text('{nivel_1}')",
                 f"span:has-text('{nivel_1}')",
                 f"a:has-text('{nivel_1}')",
+                f"div:has-text('{nivel_1}')",
+                f"text='{nivel_1}'",
             ]
             
             for sel in balde_selectors:
                 try:
                     element = await self.page.wait_for_selector(sel, timeout=3000)
                     if element:
-                        # Tentar achar "+" proximo
-                        parent = await element.evaluate_handle(
-                            "el => el.closest('tr') || el.parentElement"
-                        )
-                        plus_btn = await parent.query_selector(
-                            "text='+', .expand, .toggle, button"
-                        )
-                        if plus_btn:
-                            await plus_btn.click()
-                        else:
-                            await element.click()
+                        is_vis = await element.is_visible()
+                        if not is_vis:
+                            continue
+                        logger.info(f"  Encontrou balde via: {sel}")
+                        
+                        # Tentar achar "+" ou icone de expandir proximo
+                        try:
+                            parent = await element.evaluate_handle(
+                                "el => el.closest('tr') || el.parentElement"
+                            )
+                            plus_btn = await parent.query_selector(
+                                ".expand, .toggle, button, [class*='expand'], [class*='plus']"
+                            )
+                            if plus_btn and await plus_btn.is_visible():
+                                await plus_btn.click()
+                                logger.info("  Clicou no botao expandir (+)")
+                            else:
+                                if self.anti:
+                                    await self.anti.human_click_element(self.page, sel)
+                                else:
+                                    await element.click()
+                                logger.info("  Clicou direto no balde")
+                        except Exception:
+                            if self.anti:
+                                await self.anti.human_click_element(self.page, sel)
+                            else:
+                                await element.click()
+                        
                         balde_clicked = True
                         break
                 except Exception:
                     continue
 
+            # Fallback: JS search + click
+            if not balde_clicked:
+                logger.info(f"  Seletores falharam - buscando '{nivel_1}' via JS...")
+                try:
+                    js_result = await self.page.evaluate(f"""
+                        () => {{
+                            const target = '{nivel_1}'.toLowerCase();
+                            // Buscar em TDs, SPANs, As, DIVs
+                            const elements = document.querySelectorAll('td, span, a, div, tr');
+                            for (const el of elements) {{
+                                const text = (el.textContent || '').trim().toLowerCase();
+                                if (text.includes(target) && el.offsetWidth > 0 && el.offsetHeight > 0) {{
+                                    const rect = el.getBoundingClientRect();
+                                    if (rect.width > 10 && rect.height > 5 && rect.width < 500) {{
+                                        return {{
+                                            found: true,
+                                            x: Math.round(rect.x + rect.width / 2),
+                                            y: Math.round(rect.y + rect.height / 2),
+                                            tag: el.tagName.toLowerCase(),
+                                            text: el.textContent.trim().substring(0, 50)
+                                        }};
+                                    }}
+                                }}
+                            }}
+                            return {{ found: false }};
+                        }}
+                    """)
+                    
+                    if js_result and js_result.get("found"):
+                        x, y = js_result["x"], js_result["y"]
+                        logger.info(
+                            f"  JS encontrou balde: tag={js_result['tag']} "
+                            f"text='{js_result['text']}' em ({x},{y})"
+                        )
+                        if self.anti:
+                            await self.anti.human_click(self.page, x, y)
+                        else:
+                            await self.page.mouse.click(x, y)
+                        balde_clicked = True
+                except Exception as e:
+                    logger.warning(f"  JS busca balde falhou: {e}")
+
+            # Fallback final: Vision API
             if not balde_clicked:
                 logger.warning(f"Nao encontrou balde '{nivel_1}' - tentando Vision")
                 balde_clicked = await self._vision_find_and_click(nivel_1)
 
             if not balde_clicked:
                 logger.error(f"Falha ao selecionar balde nivel 1: '{nivel_1}'")
+                await self._take_screenshot("balde_nivel1_failed")
                 return False
+            
+            logger.info(f"  Balde nivel 1 '{nivel_1}' clicado!")
 
             # 3.2 Esperar sub-menu
             logger.info("Esperando sub-menu abrir...")
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2)
 
             # 3.3 Clicar no sub-balde
             logger.info(f"Clicando no sub-balde: '{nivel_2}'")
             await self._human_delay(300, 600)
             
             sub_clicked = await self._safe_click_text(nivel_2)
+            
+            # Fallback: JS search para sub-balde
             if not sub_clicked:
-                # Tentar scroll no sub-menu
+                logger.info(f"  Buscando '{nivel_2}' via JS...")
+                try:
+                    js_sub = await self.page.evaluate(f"""
+                        () => {{
+                            const target = '{nivel_2}'.toLowerCase();
+                            const elements = document.querySelectorAll('td, span, a, div, li');
+                            for (const el of elements) {{
+                                const text = (el.textContent || '').trim().toLowerCase();
+                                if (text.includes(target) && el.offsetWidth > 0) {{
+                                    const rect = el.getBoundingClientRect();
+                                    if (rect.width > 5 && rect.height > 5 && rect.width < 400) {{
+                                        return {{
+                                            found: true,
+                                            x: Math.round(rect.x + rect.width / 2),
+                                            y: Math.round(rect.y + rect.height / 2)
+                                        }};
+                                    }}
+                                }}
+                            }}
+                            return {{ found: false }};
+                        }}
+                    """)
+                    
+                    if js_sub and js_sub.get("found"):
+                        x, y = js_sub["x"], js_sub["y"]
+                        logger.info(f"  JS encontrou sub-balde em ({x},{y})")
+                        if self.anti:
+                            await self.anti.human_click(self.page, x, y)
+                        else:
+                            await self.page.mouse.click(x, y)
+                        sub_clicked = True
+                except Exception as e:
+                    logger.warning(f"  JS busca sub-balde falhou: {e}")
+
+            if not sub_clicked:
+                # Scroll no sub-menu
                 logger.info("Tentando scroll no sub-menu...")
                 sub_menu = await self.page.query_selector(
-                    "[class*='submenu'], [class*='dropdown'], .popover"
+                    "[class*='submenu'], [class*='dropdown'], .popover, [class*='tree']"
                 )
                 if sub_menu:
                     await sub_menu.evaluate("el => el.scrollTop += 200")
@@ -666,13 +886,19 @@ class BMGFlowExecutor:
                     sub_clicked = await self._safe_click_text(nivel_2)
 
             if not sub_clicked:
+                # Vision como ultimo recurso
+                logger.info(f"  Usando Vision para encontrar '{nivel_2}'...")
+                sub_clicked = await self._vision_find_and_click(nivel_2)
+
+            if not sub_clicked:
                 logger.error(f"Falha ao selecionar sub-balde: '{nivel_2}'")
                 await self._take_screenshot("subbalde_failed")
                 return False
 
             # 3.4 Esperar cliente carregar
-            logger.info("Esperando cliente carregar...")
+            logger.info(f"Sub-balde '{nivel_2}' clicado! Esperando cliente carregar...")
             await asyncio.sleep(3)
+            await self._take_screenshot("balde_selected")
             
             logger.info(f"Balde selecionado: {nivel_1} -> {nivel_2}")
             return True
