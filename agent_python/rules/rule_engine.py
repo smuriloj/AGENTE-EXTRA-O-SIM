@@ -1,13 +1,29 @@
 """
 =============================================================================
-  MOTOR DE REGRAS - Decisao Inteligente do Agente
+  MOTOR DE REGRAS - Portal BMG (PRODUCAO)
 =============================================================================
   Avalia condicoes e decide acoes com base em:
-  - Padroes de texto (regex)
+  - Padroes de texto (regex) especificos do portal BMG
   - Tipo de popup
   - Estado atual do agente
   - Historico de acoes
   - Nivel de confianca da IA
+  
+  REGRAS BMG-ESPECIFICAS:
+  - R010: Script de Atendimento → DISMISS
+  - R011: Cliente Vulneravel → DISMISS
+  - R012: Finalizar Atendimento → CONFIRM
+  - R013: Oferta Disponivel → DISMISS
+  - R014: Aviso de Produto Indisponivel → DISMISS
+  - R015: Validacao Biometrica → SKIP (PULAR)
+  - R016: Erro de Simulacao → RETRY
+  - R017: Limite de Atendimento → STOP
+  
+  FILOSOFIA:
+  - Se reconhece → executa a regra
+  - Se NAO reconhece → PARA e pede ajuda
+  - Na duvida → pede revisao humana
+  - NUNCA adivinha ou chuta
 =============================================================================
 """
 
@@ -23,10 +39,10 @@ logger = logging.getLogger("agent.rules")
 class RuleAction(Enum):
     """Acoes que o motor de regras pode decidir"""
     CONTINUE = auto()          # Continuar o fluxo normalmente
-    DISMISS_POPUP = auto()     # Fechar/dispensar popup
+    DISMISS_POPUP = auto()     # Fechar/dispensar popup (clicar Fechar)
     CLICK_YES = auto()         # Clicar em "Sim" / "OK" / "Confirmar"
     CLICK_NO = auto()          # Clicar em "Nao" / "Cancelar"
-    RETRY = auto()             # Tentar novamente (ex: login expirado)
+    RETRY = auto()             # Tentar novamente
     CONSULT_AUX = auto()       # Ir ao sistema auxiliar buscar dados
     FILL_FIELD = auto()        # Preencher campo que esta faltando
     MARK_NO_OFFER = auto()     # Marcar como sem oferta
@@ -35,6 +51,11 @@ class RuleAction(Enum):
     STOP_AND_LOG = auto()      # Parar e registrar erro
     RELOGIN = auto()           # Refazer login (sessao expirada)
     SKIP = auto()              # Pular esta etapa
+    CLICK_FECHAR = auto()      # Clicar especificamente em "Fechar"
+    CLICK_CONFIRMAR = auto()   # Clicar especificamente em "Confirmar"
+    CLICK_PULAR = auto()       # Clicar especificamente em "Pular"
+    CLICK_DESISTIR = auto()    # Clicar especificamente em "Desistir"
+    CLICK_OUTSIDE = auto()     # Clicar fora do modal para fechar
 
 
 @dataclass
@@ -67,7 +88,7 @@ class RuleEvaluation:
 
 class RuleEngine:
     """
-    Motor de regras do agente.
+    Motor de regras do agente para o portal BMG.
     
     FILOSOFIA:
     - Se reconhece -> executa a regra
@@ -80,11 +101,12 @@ class RuleEngine:
         self.rules: list[Rule] = []
         self.evaluation_history: list[RuleEvaluation] = []
         self._load_default_rules()
+        self._load_bmg_rules()
 
     def _load_default_rules(self):
-        """Carrega as regras padrao do agente"""
+        """Carrega as regras padrao (genericas) do agente"""
         self.rules = [
-            # ---- POPUPS CONHECIDOS ----
+            # ---- POPUPS GENERICOS ----
             Rule(
                 id="R001",
                 name="Popup de Confirmacao",
@@ -110,6 +132,8 @@ class RuleEngine:
                     r"timeout",
                     r"token\s+(expirado|invalido)",
                     r"fa[cç]a\s+login\s+novamente",
+                    r"acesso\s+expirou",
+                    r"reconectar",
                 ],
                 popup_types=["session_expired"],
                 action=RuleAction.RELOGIN,
@@ -223,6 +247,239 @@ class RuleEngine:
             ),
         ]
 
+    def _load_bmg_rules(self):
+        """Carrega regras ESPECIFICAS do portal BMG"""
+        bmg_rules = [
+            # ---- POPUPS BMG ----
+            Rule(
+                id="R010",
+                name="Script de Atendimento BMG",
+                description=(
+                    "Popup grande com script de atendimento que aparece ao abrir cliente. "
+                    "Contém texto 'Sr.(a) precisa...' ou 'script de atendimento'. "
+                    "Tem botao 'Fechar' no rodape."
+                ),
+                priority=9,
+                patterns=[
+                    r"script\s+de\s+atendimento",
+                    r"sr\.?\(a\)\s+precisa",
+                    r"informar\s+ao?\s+cliente",
+                    r"obrigat[oó]rio\s+ler\s+o\s+script",
+                    r"leia\s+o\s+script",
+                    r"procedimento\s+de\s+atendimento",
+                    r"aten[cç][aã]o.*script",
+                ],
+                popup_types=["script", "info", "warning"],
+                action=RuleAction.CLICK_FECHAR,
+                metadata={"close_button": "Fechar", "bmg_popup": True},
+            ),
+            Rule(
+                id="R011",
+                name="Cliente Vulneravel BMG",
+                description=(
+                    "Popup de alerta sobre cliente vulneravel. "
+                    "Aparece com icone de atencao e texto sobre cliente sensivel. "
+                    "Tem botao 'Fechar'."
+                ),
+                priority=9,
+                patterns=[
+                    r"cliente\s+vulner[aá]vel",
+                    r"vulner[aá]vel",
+                    r"aten[cç][aã]o.*cliente\s+(sens[ií]vel|vulner)",
+                    r"cuidado\s+(especial|redobrado)",
+                    r"cliente\s+idoso",
+                    r"necessidades\s+especiais",
+                    r"pessoa\s+vulner",
+                ],
+                popup_types=["vulnerable", "warning"],
+                action=RuleAction.CLICK_FECHAR,
+                metadata={"close_button": "Fechar", "bmg_popup": True},
+            ),
+            Rule(
+                id="R012",
+                name="Finalizar Atendimento BMG",
+                description=(
+                    "Dialog de confirmacao que aparece ao clicar DESISTIR. "
+                    "Pergunta se quer finalizar o atendimento. "
+                    "Tem botoes 'Confirmar' e 'Fechar/Cancelar'."
+                ),
+                priority=10,
+                patterns=[
+                    r"finalizar\s+atendimento",
+                    r"deseja\s+(desistir|finalizar)",
+                    r"confirmar?\s+desist[eê]ncia",
+                    r"encerrar\s+atendimento",
+                    r"desistir\s+do\s+atendimento",
+                    r"voc[eê]\s+deseja\s+desistir",
+                ],
+                popup_types=["confirmation"],
+                action=RuleAction.CLICK_CONFIRMAR,
+                metadata={"confirm_button": "Confirmar", "bmg_popup": True},
+            ),
+            Rule(
+                id="R013",
+                name="Oferta Disponivel BMG",
+                description=(
+                    "Popup informativo sobre ofertas disponiveis para o cliente. "
+                    "Pode aparecer ao abrir os dados do cliente."
+                ),
+                priority=7,
+                patterns=[
+                    r"oferta\s+dispon[ií]vel",
+                    r"produto\s+dispon[ií]vel",
+                    r"nova\s+oferta",
+                    r"oferta\s+especial",
+                    r"oferta\s+pr[eé]-aprovada",
+                ],
+                popup_types=["info", "offer"],
+                action=RuleAction.CLICK_FECHAR,
+                metadata={"close_button": "Fechar", "bmg_popup": True},
+            ),
+            Rule(
+                id="R014",
+                name="Produto Indisponivel BMG",
+                description=(
+                    "Aviso de que um produto especifico nao esta disponivel. "
+                    "Pode ser popup ou mensagem na tela."
+                ),
+                priority=6,
+                patterns=[
+                    r"produto\s+indispon[ií]vel",
+                    r"n[aã]o\s+h[aá]\s+produto",
+                    r"nenhum\s+produto\s+dispon",
+                    r"produto\s+n[aã]o\s+compat",
+                    r"sem\s+produto",
+                ],
+                popup_types=["info", "warning"],
+                action=RuleAction.DISMISS_POPUP,
+                metadata={"bmg_popup": True},
+            ),
+            Rule(
+                id="R015",
+                name="Validacao Biometrica BMG",
+                description=(
+                    "Tela de validacao biometrica pos-login. "
+                    "Agente deve clicar em PULAR."
+                ),
+                priority=10,
+                patterns=[
+                    r"valida[cç][aã]o\s+biom[eé]trica",
+                    r"biometria",
+                    r"indicador\s+direito",
+                    r"digital",
+                    r"leitura\s+biom",
+                ],
+                popup_types=[],
+                action=RuleAction.CLICK_PULAR,
+                metadata={"button": "Pular", "bmg_screen": True},
+            ),
+            Rule(
+                id="R016",
+                name="Erro de Simulacao BMG",
+                description=(
+                    "Erro durante processamento da simulacao. "
+                    "Pode ser timeout ou erro do servidor."
+                ),
+                priority=8,
+                patterns=[
+                    r"erro\s+(na|de)\s+simula",
+                    r"simula[cç][aã]o\s+falhou",
+                    r"n[aã]o\s+foi\s+poss[ií]vel\s+simular",
+                    r"erro\s+ao\s+processar",
+                    r"timeout\s+na\s+simula",
+                ],
+                popup_types=["error"],
+                action=RuleAction.RETRY,
+                max_retries=2,
+                metadata={"bmg_popup": True},
+            ),
+            Rule(
+                id="R017",
+                name="Limite de Atendimento BMG",
+                description=(
+                    "Limite de atendimentos atingido. "
+                    "Agente deve parar e reportar."
+                ),
+                priority=10,
+                patterns=[
+                    r"limite\s+de\s+atendimento",
+                    r"m[aá]ximo\s+de\s+atendimento",
+                    r"n[aã]o\s+pode\s+mais\s+atender",
+                    r"cota\s+esgotada",
+                    r"limite\s+di[aá]rio",
+                ],
+                popup_types=["warning", "error"],
+                action=RuleAction.STOP_AND_LOG,
+                metadata={"critical": True, "bmg_popup": True, "reason": "limite_atendimento"},
+            ),
+            Rule(
+                id="R018",
+                name="Popup Generico Fechar BMG",
+                description=(
+                    "Qualquer popup com botao 'Fechar' que nao se encaixa "
+                    "nas regras anteriores. Acao segura: fechar."
+                ),
+                priority=2,
+                patterns=[
+                    r"fechar",
+                    r"aten[cç][aã]o",
+                    r"aviso",
+                    r"informa[cç][aã]o",
+                ],
+                popup_types=["info", "warning"],
+                action=RuleAction.CLICK_FECHAR,
+                metadata={"bmg_popup": True, "generic_close": True},
+            ),
+            Rule(
+                id="R019",
+                name="Contrato/Proposta em Andamento",
+                description=(
+                    "Alerta que ja existe contrato ou proposta em andamento "
+                    "para este cliente."
+                ),
+                priority=8,
+                patterns=[
+                    r"contrato\s+em\s+andamento",
+                    r"proposta\s+em\s+andamento",
+                    r"opera[cç][aã]o\s+em\s+andamento",
+                    r"j[aá]\s+existe\s+(contrato|proposta)",
+                    r"cliente\s+j[aá]\s+possui\s+(contrato|proposta)",
+                ],
+                popup_types=["warning", "info"],
+                action=RuleAction.CLICK_FECHAR,
+                metadata={"bmg_popup": True, "skip_client": True},
+            ),
+            Rule(
+                id="R020",
+                name="IN100/Dados Beneficio",
+                description=(
+                    "Popup sobre consulta IN100 ou dados de beneficio INSS."
+                ),
+                priority=7,
+                patterns=[
+                    r"in100",
+                    r"consulta\s+in\s*100",
+                    r"dados?\s+do?\s+benef[ií]cio",
+                    r"benef[ií]cio\s+inss",
+                    r"consulta\s+benef[ií]cio",
+                ],
+                popup_types=["info", "warning"],
+                action=RuleAction.CLICK_FECHAR,
+                metadata={"bmg_popup": True},
+            ),
+        ]
+
+        # Adicionar regras BMG ao motor
+        self.rules.extend(bmg_rules)
+        
+        # Reordenar por prioridade
+        self.rules.sort(key=lambda r: r.priority, reverse=True)
+        
+        logger.info(
+            f"Motor de regras carregado: {len(self.rules)} regras "
+            f"({len(bmg_rules)} BMG-especificas)"
+        )
+
     def evaluate(
         self,
         text: str,
@@ -250,10 +507,14 @@ class RuleEngine:
             score = 0.0
 
             # Match por padrao de texto (regex)
+            pattern_matches = 0
             for pattern in rule.patterns:
                 if re.search(pattern, text_lower, re.IGNORECASE):
-                    score += 1.0
-                    break
+                    pattern_matches += 1
+            
+            if pattern_matches > 0:
+                # Mais patterns matched = mais confianca
+                score += min(pattern_matches * 0.5, 1.5)
 
             # Match por tipo de popup
             if popup_type and popup_type in rule.popup_types:
@@ -284,6 +545,19 @@ class RuleEngine:
                     or ai_confidence < 0.7
                 ),
             )
+            
+            logger.info(
+                f"Regra matched: {best_rule.id} '{best_rule.name}' "
+                f"→ {best_rule.action.name} (score: {best_score:.2f})"
+            )
+            
+            # Log de regras alternativas (debug)
+            if len(matched_rules) > 1:
+                alt = matched_rules[1]
+                logger.info(
+                    f"  Alt: {alt[0].id} '{alt[0].name}' (score: {alt[1]:.2f})"
+                )
+                
         else:
             # NENHUMA REGRA RECONHECEU -> comportamento SEGURO
             evaluation = RuleEvaluation(
@@ -294,6 +568,10 @@ class RuleEngine:
                 should_screenshot=True,
                 needs_approval=True,
             )
+            logger.warning(
+                f"NENHUMA REGRA MATCHED para texto: "
+                f"'{text_lower[:100]}...' popup_type='{popup_type}'"
+            )
 
         # Se confianca da IA muito baixa, sempre pedir revisao
         if ai_confidence < 0.5:
@@ -302,14 +580,40 @@ class RuleEngine:
             evaluation.reason += " [Confianca da IA muito baixa]"
 
         self.evaluation_history.append(evaluation)
-        logger.info(f"Regra avaliada: {evaluation.reason} -> {evaluation.action.name}")
         return evaluation
+
+    def evaluate_vision_result(
+        self, interpretation, text_override: str = ""
+    ) -> RuleEvaluation:
+        """
+        Avalia resultado direto do VisionModule.
+        Extrai texto e tipo do popup do ScreenInterpretation.
+        
+        Args:
+            interpretation: ScreenInterpretation do VisionModule
+            text_override: Texto adicional para avaliar
+        """
+        text = text_override or interpretation.popup_message or ""
+        
+        # Adicionar texto de notas e mensagens de erro
+        if interpretation.error_message:
+            text += " " + interpretation.error_message
+        if hasattr(interpretation, 'extra_data') and interpretation.extra_data:
+            notes = interpretation.extra_data.get("notes", "")
+            if notes:
+                text += " " + notes
+        
+        return self.evaluate(
+            text=text,
+            popup_type=interpretation.popup_type,
+            ai_confidence=interpretation.confidence,
+        )
 
     def add_rule(self, rule: Rule):
         """Adiciona nova regra ao motor"""
         self.rules.append(rule)
         self.rules.sort(key=lambda r: r.priority, reverse=True)
-        logger.info(f"Nova regra adicionada: {rule.name}")
+        logger.info(f"Nova regra adicionada: {rule.name} (prioridade: {rule.priority})")
 
     def disable_rule(self, rule_id: str):
         """Desativa uma regra"""
@@ -319,15 +623,39 @@ class RuleEngine:
                 logger.info(f"Regra desativada: {rule.name}")
                 return
 
+    def enable_rule(self, rule_id: str):
+        """Reativa uma regra"""
+        for rule in self.rules:
+            if rule.id == rule_id:
+                rule.is_active = True
+                logger.info(f"Regra reativada: {rule.name}")
+                return
+
+    def get_rule_by_id(self, rule_id: str) -> Optional[Rule]:
+        """Busca regra por ID"""
+        for rule in self.rules:
+            if rule.id == rule_id:
+                return rule
+        return None
+
+    def get_bmg_rules(self) -> List[Rule]:
+        """Retorna apenas regras BMG-especificas"""
+        return [r for r in self.rules if r.metadata.get("bmg_popup") or r.metadata.get("bmg_screen")]
+
     def get_stats(self) -> Dict[str, Any]:
         """Retorna estatisticas do motor de regras"""
         return {
             "total_rules": len(self.rules),
             "active_rules": sum(1 for r in self.rules if r.is_active),
+            "bmg_rules": len(self.get_bmg_rules()),
             "total_evaluations": len(self.evaluation_history),
             "rules_triggered": {
                 r.name: r.times_triggered
                 for r in self.rules
                 if r.times_triggered > 0
             },
+            "unmatched_count": sum(
+                1 for e in self.evaluation_history
+                if e.matched_rule is None
+            ),
         }

@@ -1,9 +1,8 @@
 """
 =============================================================================
-  EXECUTOR DE FLUXO COMPLETO - PORTAL BMG
+  EXECUTOR DE FLUXO COMPLETO - PORTAL BMG (PRODUCAO)
 =============================================================================
-  Este e o CEREBRO OPERACIONAL do agente.
-  Executa todo o fluxo real no portal BMG usando Playwright.
+  CEREBRO OPERACIONAL do agente. Executa todo o fluxo real no portal BMG.
   
   FLUXO:
   ======
@@ -14,23 +13,23 @@
   
   INTELIGENCIA:
   =============
-  - Usa GPT-4 Vision para interpretar telas desconhecidas
-  - Motor de regras para popups conhecidos
-  - Recovery automatico (reload, re-login)
-  - Logs detalhados de cada acao
-  - Screenshots em cada erro
+  - GPT-4o Vision para interpretar telas desconhecidas
+  - Motor de regras com 20 regras BMG-especificas
+  - Anti-deteccao (mouse Bezier, typing humano, fingerprint)
+  - Recovery automatico (reload, re-login, session expiry)
+  - Logs detalhados + screenshots em cada erro
   
-  ANTI-DETECCAO:
-  ==============
-  - Digitacao com delay humano (80-100ms entre teclas)
-  - Pausas aleatorias entre acoes
-  - Mouse movements naturais
-  - Navegador real Chrome (nao headless)
-  - User-Agent e locale pt-BR
+  INTEGRACOES:
+  ============
+  - VisionModule (OpenAI GPT-4o real)
+  - RuleEngine (20 regras)
+  - AntiDetection (mouse, typing, fingerprint)
+  - ExcelManager (BALDES.xlsx)
 =============================================================================
 """
 
 import asyncio
+import json
 import logging
 import random
 import re
@@ -45,9 +44,9 @@ logger = logging.getLogger("agent.bmg_flow")
 @dataclass 
 class ProductInfo:
     """Informacao de um produto extraido da simulacao"""
-    nome: str              # Ex: "Crédito na Conta"
+    nome: str              # Ex: "Credito na Conta"
     sub_nome: str          # Ex: "Super Conta BMG - INSS"
-    full_name: str         # Ex: "Crédito na Conta - Super Conta BMG - INSS"
+    full_name: str         # Ex: "Credito na Conta - Super Conta BMG - INSS"
     valor: str             # Ex: "3.819,02"
     parcelas: str          # Ex: "em 15x de 716,67"
     valor_formatado: str   # Ex: "3.819,02 em 15x de 716,67"
@@ -68,34 +67,31 @@ class ClientResult:
 
 class BMGFlowExecutor:
     """
-    Executor do fluxo completo no portal BMG.
+    Executor do fluxo completo no portal BMG (PRODUCAO).
     
     DEPENDENCIAS:
-    - Playwright (async)
-    - VisionModule (GPT-4 Vision)
+    - Playwright (async) page object
+    - VisionModule (GPT-4o real)
     - ExcelManager (openpyxl)
-    - RuleEngine
-    
-    USO:
-    ----
-    flow = BMGFlowExecutor(page, vision, excel, rule_engine, config)
-    await flow.execute_full_session(baldes=["Crédito na Conta/CNC Novo"])
+    - RuleEngine (20 regras)
+    - AntiDetection (mouse, typing, fingerprint)
     """
 
-    def __init__(self, page, vision_module, excel_manager, rule_engine, config: Dict):
-        """
-        Args:
-            page: Playwright page object (ja inicializado)
-            vision_module: VisionModule com API key configurada
-            excel_manager: ExcelManager com BALDES.xlsx carregado
-            rule_engine: RuleEngine com regras carregadas
-            config: Dict com configuracoes (timeouts, credenciais, etc)
-        """
+    def __init__(
+        self,
+        page,
+        vision_module,
+        excel_manager,
+        rule_engine,
+        config: Dict,
+        anti_detection=None,
+    ):
         self.page = page
         self.vision = vision_module
         self.excel = excel_manager
         self.rules = rule_engine
         self.config = config
+        self.anti = anti_detection
         
         # Estado da sessao
         self.is_logged_in = False
@@ -106,6 +102,7 @@ class BMGFlowExecutor:
         self.clients_error = 0
         self.consecutive_errors = 0
         self.max_consecutive_errors = 5
+        self.vision_calls = 0
         
         # Configuracoes
         self.screenshot_dir = config.get("screenshot_dir", "agent_python/screenshots")
@@ -117,21 +114,30 @@ class BMGFlowExecutor:
 
     async def _human_delay(self, min_ms: int = 500, max_ms: int = 2000):
         """Pausa aleatoria para parecer humano"""
-        delay = random.randint(min_ms, max_ms) / 1000.0
-        await asyncio.sleep(delay)
+        if self.anti:
+            await self.anti.human_pause(min_ms / 1000.0, max_ms / 1000.0)
+        else:
+            delay = random.randint(min_ms, max_ms) / 1000.0
+            await asyncio.sleep(delay)
 
-    async def _type_human(self, selector: str, text: str, delay_ms: int = 80):
-        """Digita texto como humano (tecla por tecla com delay)"""
-        await self.page.click(selector)
-        await asyncio.sleep(0.3)
-        await self.page.fill(selector, "")  # Limpar campo
-        await self.page.type(selector, text, delay=delay_ms)
+    async def _type_human(self, selector: str, text: str):
+        """Digita texto como humano"""
+        if self.anti:
+            await self.anti.human_type(self.page, selector, text)
+        else:
+            await self.page.click(selector)
+            await asyncio.sleep(0.3)
+            await self.page.fill(selector, "")
+            await self.page.type(selector, text, delay=80)
 
     async def _safe_click(self, selector: str, timeout: int = 10000) -> bool:
         """Clica em elemento com tratamento de erro"""
         try:
             await self.page.wait_for_selector(selector, state="visible", timeout=timeout)
-            await self.page.click(selector)
+            if self.anti:
+                await self.anti.human_click_element(self.page, selector)
+            else:
+                await self.page.click(selector)
             return True
         except Exception as e:
             logger.warning(f"Falha ao clicar '{selector}': {e}")
@@ -144,16 +150,30 @@ class BMGFlowExecutor:
             f"a:has-text('{text}')",
             f"input[value='{text}']",
             f"text='{text}'",
-            f"//*[contains(text(),'{text}')]",
         ]
         for sel in selectors:
             try:
                 element = await self.page.wait_for_selector(sel, timeout=3000)
                 if element:
-                    await element.click()
+                    if self.anti:
+                        await self.anti.human_click_element(self.page, sel)
+                    else:
+                        await element.click()
                     return True
             except Exception:
                 continue
+        
+        # Fallback: XPath
+        try:
+            element = await self.page.wait_for_selector(
+                f"//*[contains(text(),'{text}')]", timeout=3000
+            )
+            if element:
+                await element.click()
+                return True
+        except Exception:
+            pass
+        
         logger.warning(f"Nao encontrou elemento com texto '{text}'")
         return False
 
@@ -187,17 +207,6 @@ class BMGFlowExecutor:
         except Exception:
             return False
 
-    async def _is_button_enabled(self, selector: str) -> bool:
-        """Verifica se botao esta habilitado"""
-        try:
-            element = await self.page.query_selector(selector)
-            if element:
-                disabled = await element.get_attribute("disabled")
-                return disabled is None
-            return False
-        except Exception:
-            return False
-
     def _check_session_expiry(self) -> bool:
         """Verifica se sessao esta proxima de expirar"""
         if not self.session_start:
@@ -211,10 +220,7 @@ class BMGFlowExecutor:
     # =========================================================================
 
     async def execute_login(self) -> bool:
-        """
-        Executa login completo no portal BMG.
-        Inclui: navegar → preencher → clicar → verificar
-        """
+        """Executa login completo no portal BMG com anti-deteccao"""
         logger.info("=" * 60)
         logger.info("FASE 1: LOGIN")
         logger.info("=" * 60)
@@ -233,27 +239,39 @@ class BMGFlowExecutor:
             await self.page.wait_for_selector("#username", state="visible", timeout=15000)
             logger.info("Pagina de login carregada")
 
-            # 1.2 Esperar reCAPTCHA v3
-            await asyncio.sleep(2)
+            # 1.2 Aquecimento reCAPTCHA v3 (movimentos de mouse naturais)
+            if self.anti:
+                await self.anti.warm_up_for_recaptcha(self.page, duration_sec=3.0)
+            else:
+                await asyncio.sleep(2)
 
             # 1.3 Preencher usuario (digitacao humana)
             logger.info("Preenchendo usuario...")
-            await self._type_human("#username", username, delay_ms=80)
+            await self._type_human("#username", username)
 
-            # 1.4 Preencher senha
-            logger.info("Preenchendo senha...")
+            # 1.4 Pausa natural entre campos
             await self._human_delay(400, 800)
-            await self._type_human("#rawpassword", password, delay_ms=100)
 
-            # 1.5 Pausa humana antes de clicar
+            # 1.5 Preencher senha
+            logger.info("Preenchendo senha...")
+            await self._type_human("#rawpassword", password)
+
+            # 1.6 Acao aleatoria humana
+            if self.anti:
+                await self.anti.maybe_do_something_human(self.page)
+
+            # 1.7 Pausa antes de clicar Entrar
             await self._human_delay(800, 1500)
 
-            # 1.6 Clicar Entrar
+            # 1.8 Clicar Entrar
             logger.info("Clicando 'Entrar'...")
             async with self.page.expect_navigation(timeout=30000, wait_until="networkidle"):
-                await self.page.click("input[name='submit']")
+                if self.anti:
+                    await self.anti.human_click_element(self.page, "input[name='submit']")
+                else:
+                    await self.page.click("input[name='submit']")
 
-            # 1.7 Verificar resultado
+            # 1.9 Verificar resultado
             current_url = self.page.url
             if "dnabmg.help.com.br" in current_url and "cas/login" not in current_url:
                 logger.info("LOGIN BEM-SUCEDIDO!")
@@ -262,6 +280,14 @@ class BMGFlowExecutor:
                 return True
             else:
                 logger.error(f"Login falhou. URL: {current_url}")
+                # Verificar mensagem de erro
+                try:
+                    error_el = await self.page.query_selector("#erros > #msg")
+                    if error_el:
+                        error_text = await error_el.text_content()
+                        logger.error(f"Mensagem de erro: {error_text}")
+                except Exception:
+                    pass
                 await self._take_screenshot("login_failed")
                 return False
 
@@ -275,26 +301,18 @@ class BMGFlowExecutor:
     # =========================================================================
 
     async def skip_biometric(self) -> bool:
-        """
-        Detecta e pula tela de validacao biometrica.
-        Clica em "Pular".
-        """
+        """Detecta e pula tela de validacao biometrica"""
         logger.info("=" * 60)
         logger.info("FASE 2: PULAR BIOMETRIA")
         logger.info("=" * 60)
 
         try:
-            # Esperar tela carregar
             await asyncio.sleep(2)
-            
             page_text = await self._get_page_text()
             
-            # Verificar se estamos na tela de biometria
             biometric_indicators = [
-                "Validação Biométrica",
-                "Validacao Biometrica",
-                "biometri",
-                "Indicador Direito",
+                "Validação Biométrica", "Validacao Biometrica",
+                "biometri", "Indicador Direito",
             ]
             
             is_biometric = any(ind.lower() in page_text.lower() for ind in biometric_indicators)
@@ -306,29 +324,24 @@ class BMGFlowExecutor:
             logger.info("Tela de biometria detectada!")
             await self._human_delay(500, 1000)
 
-            # Clicar em "Pular"
-            clicked = await self._safe_click_text("Pular")
-            if not clicked:
-                # Tentar seletores alternativos
-                alt_selectors = [
-                    "button:has-text('PULAR')",
-                    "a:has-text('Pular')",
-                    ".btn:has-text('Pular')",
-                ]
-                for sel in alt_selectors:
-                    if await self._safe_click(sel, timeout=3000):
-                        clicked = True
-                        break
+            # Tentar clicar PULAR com seletores
+            pular_selectors = [
+                "button:has-text('Pular')",
+                "button:has-text('PULAR')",
+                "a:has-text('Pular')",
+                "input[value='Pular']",
+                ".btn:has-text('Pular')",
+            ]
+            
+            for sel in pular_selectors:
+                if await self._safe_click(sel, timeout=3000):
+                    logger.info("Botao PULAR clicado!")
+                    await asyncio.sleep(2)
+                    return True
 
-            if clicked:
-                logger.info("Botao PULAR clicado!")
-                await asyncio.sleep(2)
-                return True
-            else:
-                logger.error("Nao conseguiu clicar em PULAR")
-                await self._take_screenshot("biometric_pular_failed")
-                # Tentar usar Vision API pra encontrar o botao
-                return await self._vision_find_and_click("Pular")
+            # Fallback: Vision API para encontrar PULAR
+            logger.info("Usando Vision API para encontrar PULAR...")
+            return await self._vision_find_and_click("Pular")
 
         except Exception as e:
             logger.error(f"Erro na biometria: {e}")
@@ -340,33 +353,23 @@ class BMGFlowExecutor:
     # =========================================================================
 
     async def select_balde(self, nivel_1: str, nivel_2: str) -> bool:
-        """
-        Seleciona balde no menu lateral.
-        
-        Args:
-            nivel_1: Nome do balde principal (ex: "Crédito na Conta")
-            nivel_2: Nome do sub-balde (ex: "CNC Novo")
-        """
+        """Seleciona balde no menu lateral"""
         logger.info("=" * 60)
-        logger.info(f"FASE 3: SELECIONAR BALDE: {nivel_1} → {nivel_2}")
+        logger.info(f"FASE 3: SELECIONAR BALDE: {nivel_1} -> {nivel_2}")
         logger.info("=" * 60)
 
         try:
-            # Verificar que estamos na tela de Atendimento
-            await self.page.wait_for_selector(
-                "text=Atendimento", timeout=10000
-            )
+            # Esperar tela de Atendimento
+            await self.page.wait_for_selector("text=Atendimento", timeout=10000)
             logger.info("Tela de Atendimento detectada")
-
-            # 3.1 Clicar no balde nivel 1 (ou no "+" dele)
-            logger.info(f"Clicando no balde: '{nivel_1}'")
             await self._human_delay(300, 700)
-            
-            # Tentar clicar no texto do balde ou no "+" ao lado
+
+            # 3.1 Clicar no balde nivel 1
+            logger.info(f"Clicando no balde: '{nivel_1}'")
             balde_clicked = False
+            
             balde_selectors = [
                 f"text='{nivel_1}'",
-                f"//*[contains(text(),'{nivel_1}')]",
                 f"td:has-text('{nivel_1}')",
                 f"span:has-text('{nivel_1}')",
                 f"a:has-text('{nivel_1}')",
@@ -376,10 +379,13 @@ class BMGFlowExecutor:
                 try:
                     element = await self.page.wait_for_selector(sel, timeout=3000)
                     if element:
-                        # Clicar no "+" que esta proximo ao texto
-                        # O "+" pode ser um botao/link ao lado
-                        parent = await element.evaluate_handle("el => el.closest('tr') || el.parentElement")
-                        plus_btn = await parent.query_selector("text='+', .expand, .toggle, button")
+                        # Tentar achar "+" proximo
+                        parent = await element.evaluate_handle(
+                            "el => el.closest('tr') || el.parentElement"
+                        )
+                        plus_btn = await parent.query_selector(
+                            "text='+', .expand, .toggle, button"
+                        )
                         if plus_btn:
                             await plus_btn.click()
                         else:
@@ -390,26 +396,28 @@ class BMGFlowExecutor:
                     continue
 
             if not balde_clicked:
-                logger.warning(f"Nao encontrou balde '{nivel_1}' - tentando Vision API")
+                logger.warning(f"Nao encontrou balde '{nivel_1}' - tentando Vision")
                 balde_clicked = await self._vision_find_and_click(nivel_1)
 
             if not balde_clicked:
                 logger.error(f"Falha ao selecionar balde nivel 1: '{nivel_1}'")
                 return False
 
-            # 3.2 Esperar sub-menu abrir
+            # 3.2 Esperar sub-menu
             logger.info("Esperando sub-menu abrir...")
             await asyncio.sleep(1.5)
 
-            # 3.3 Clicar no sub-balde (nivel 2)
+            # 3.3 Clicar no sub-balde
             logger.info(f"Clicando no sub-balde: '{nivel_2}'")
             await self._human_delay(300, 600)
             
             sub_clicked = await self._safe_click_text(nivel_2)
             if not sub_clicked:
-                # Sub-menu pode ter scrollbar - tentar scroll
+                # Tentar scroll no sub-menu
                 logger.info("Tentando scroll no sub-menu...")
-                sub_menu = await self.page.query_selector("[class*='submenu'], [class*='dropdown'], .popover")
+                sub_menu = await self.page.query_selector(
+                    "[class*='submenu'], [class*='dropdown'], .popover"
+                )
                 if sub_menu:
                     await sub_menu.evaluate("el => el.scrollTop += 200")
                     await asyncio.sleep(0.5)
@@ -424,7 +432,7 @@ class BMGFlowExecutor:
             logger.info("Esperando cliente carregar...")
             await asyncio.sleep(3)
             
-            logger.info(f"Balde selecionado: {nivel_1} → {nivel_2}")
+            logger.info(f"Balde selecionado: {nivel_1} -> {nivel_2}")
             return True
 
         except Exception as e:
@@ -437,15 +445,7 @@ class BMGFlowExecutor:
     # =========================================================================
 
     async def process_current_client(self) -> ClientResult:
-        """
-        Processa o cliente atual na tela.
-        
-        FLUXO:
-        1. Fechar popups (loop)
-        2. Verificar se dados completos (SIMULAR habilitado?)
-        3a. Se completo: clicar SIMULAR → extrair → Excel → DESISTIR
-        3b. Se incompleto: DESISTIR
-        """
+        """Processa o cliente atual na tela"""
         start_time = datetime.now()
         logger.info("-" * 60)
         logger.info("FASE 4: PROCESSAR CLIENTE")
@@ -454,31 +454,27 @@ class BMGFlowExecutor:
         result = ClientResult(success=False)
 
         try:
-            # 4.1 FECHAR POPUPS (loop inteligente)
+            # 4.1 FECHAR POPUPS
             logger.info("4.1 Verificando popups...")
             popups_closed = await self._close_all_popups()
             logger.info(f"  Popups fechados: {popups_closed}")
 
-            # 4.2 EXTRAIR NOME E CPF do cliente
+            # 4.2 EXTRAIR NOME E CPF
             logger.info("4.2 Extraindo nome e CPF...")
             client_info = await self._extract_client_info()
             result.cpf = client_info.get("cpf", "")
             result.nome = client_info.get("nome", "")
             logger.info(f"  Cliente: {result.nome} | CPF: {result.cpf}")
 
-            # 4.3 VERIFICAR SE SIMULAR ESTA HABILITADO
+            # 4.3 VERIFICAR SIMULAR
             logger.info("4.3 Verificando botao SIMULAR...")
             simular_enabled = await self._check_simular_enabled()
 
             if not simular_enabled:
-                # CLIENTE INCOMPLETO - pular
                 logger.info("  SIMULAR DESABILITADO - cliente incompleto, pulando")
                 result.status = "incomplete"
-                result.error_message = "Dados do cliente incompletos (SIMULAR desabilitado)"
-                
-                # Clicar DESISTIR
+                result.error_message = "Dados incompletos (SIMULAR desabilitado)"
                 await self._click_desistir()
-                
                 self.clients_skipped += 1
                 result.duration_seconds = (datetime.now() - start_time).total_seconds()
                 return result
@@ -486,13 +482,15 @@ class BMGFlowExecutor:
             # 4.4 SIMULAR
             logger.info("4.4 Clicando SIMULAR...")
             await self._human_delay(300, 600)
-            simular_clicked = await self._safe_click_text("Simular")
+            
+            simular_clicked = False
+            for sel in ["input[value='Simular']", "button:has-text('Simular')"]:
+                if await self._safe_click(sel, timeout=5000):
+                    simular_clicked = True
+                    break
             
             if not simular_clicked:
-                # Tentar seletores alternativos
-                simular_clicked = await self._safe_click(
-                    "input[value='Simular'], button:has-text('Simular')"
-                )
+                simular_clicked = await self._safe_click_text("Simular")
 
             if not simular_clicked:
                 logger.error("  Falha ao clicar SIMULAR")
@@ -501,17 +499,20 @@ class BMGFlowExecutor:
                 await self._click_desistir()
                 return result
 
-            # 4.5 ESPERAR RESULTADO DA SIMULACAO
+            # 4.5 ESPERAR RESULTADO
             logger.info("4.5 Aguardando resultado da simulacao...")
-            await asyncio.sleep(5)  # Simulacao pode demorar
+            await asyncio.sleep(5)
 
-            # Verificar se simulacao completou
-            page_text = await self._get_page_text()
-            if "Simulação completa" in page_text or "Simulacao completa" in page_text:
-                logger.info("  Simulacao completa!")
-            else:
-                # Esperar mais um pouco
-                await asyncio.sleep(5)
+            # Verificar se precisa esperar mais
+            for _ in range(3):
+                page_text = await self._get_page_text()
+                if any(t in page_text for t in [
+                    "Simulação completa", "Simulacao completa",
+                    "Produtos Disponíveis", "Produtos Disponiveis",
+                ]):
+                    logger.info("  Simulacao completa!")
+                    break
+                await asyncio.sleep(3)
 
             # 4.6 EXTRAIR PRODUTOS
             logger.info("4.6 Extraindo produtos da simulacao...")
@@ -531,7 +532,7 @@ class BMGFlowExecutor:
                 result.status = "no_products"
                 result.error_message = "Simulacao sem produtos disponiveis"
 
-            # 4.7 DESISTIR (volta para tela de baldes)
+            # 4.7 DESISTIR
             logger.info("4.7 Clicando DESISTIR...")
             await self._click_desistir()
 
@@ -549,38 +550,29 @@ class BMGFlowExecutor:
             self.clients_error += 1
             self.consecutive_errors += 1
             
-            # Tentar recovery
             if self.consecutive_errors >= self.max_consecutive_errors:
                 logger.critical("MUITOS ERROS CONSECUTIVOS - parar agente!")
                 raise
             
-            # Tentar desistir e continuar
             try:
                 await self._click_desistir()
             except Exception:
-                # Se nem desistir funciona, recarregar pagina
                 await self._recovery_reload()
             
             result.duration_seconds = (datetime.now() - start_time).total_seconds()
             return result
 
     # =========================================================================
-    # METODOS DE SUPORTE - POPUPS
+    # POPUPS - Deteccao e fechamento inteligente
     # =========================================================================
 
     async def _close_all_popups(self) -> int:
-        """
-        Fecha todos os popups que aparecerem.
-        Retorna numero de popups fechados.
-        
-        Conforme instrucoes do usuario:
-        "A cada 1 clique ele fecha uma caixa"
-        """
+        """Fecha todos os popups usando Vision + Rules"""
         popups_closed = 0
-        max_attempts = 10  # Maximo de popups que podem aparecer
+        max_attempts = 10
         
         for attempt in range(max_attempts):
-            # Verificar se tem algum popup/modal visivel
+            # Detectar popup (seletores primeiro, depois Vision)
             popup_detected = await self._detect_popup()
             
             if not popup_detected:
@@ -588,32 +580,29 @@ class BMGFlowExecutor:
             
             logger.info(f"  Popup detectado (tentativa {attempt + 1})")
             
-            # Tentar fechar com botao "Fechar"
-            closed = await self._try_close_popup()
+            # Estrategia 1: Tentar fechar com seletores conhecidos
+            closed = await self._try_close_popup_selectors()
             
-            if closed:
-                popups_closed += 1
-                await asyncio.sleep(0.5)  # Esperar animacao fechar
-            else:
-                # Tentar clicar fora do modal
+            if not closed:
+                # Estrategia 2: Usar Vision + Rules para decidir
+                closed = await self._try_close_popup_intelligent()
+            
+            if not closed:
+                # Estrategia 3: Clicar fora do modal
+                logger.info("  Tentando clicar fora do modal...")
                 await self.page.click("body", position={"x": 10, "y": 10})
                 await asyncio.sleep(0.5)
-                popups_closed += 1  # Contar como tentativa
+            
+            popups_closed += 1
+            await asyncio.sleep(0.5)
         
         return popups_closed
 
     async def _detect_popup(self) -> bool:
-        """Detecta se ha algum popup/modal visivel"""
+        """Detecta se ha popup/modal visivel"""
         popup_selectors = [
-            ".modal.show",
-            ".modal[style*='display: block']",
-            ".modal-dialog:visible",
-            "[class*='popup']:visible",
-            "[class*='dialog']:visible",
-            "[role='dialog']:visible",
-            ".overlay:visible",
-            # Seletores especificos do BMG
-            ".modal-content",
+            ".modal.show", ".modal[style*='display: block']",
+            ".modal-content", "[role='dialog']",
         ]
         
         for sel in popup_selectors:
@@ -624,18 +613,15 @@ class BMGFlowExecutor:
             except Exception:
                 continue
         
-        # Verificar por texto de popup conhecido
+        # Verificar textos de popup BMG
         try:
             page_text = await self._get_page_text()
             popup_texts = [
-                "Atenção",
-                "cliente vulnerável",
-                "Sr.(a) precisa",
-                "oferta disponível",
+                "Atenção", "cliente vulnerável", "Sr.(a) precisa",
+                "script de atendimento", "Finalizar Atendimento",
             ]
             for text in popup_texts:
                 if text.lower() in page_text.lower():
-                    # Verificar se ha botao Fechar visivel (confirma popup)
                     fechar = await self.page.query_selector("button:has-text('Fechar')")
                     if fechar and await fechar.is_visible():
                         return True
@@ -644,14 +630,13 @@ class BMGFlowExecutor:
         
         return False
 
-    async def _try_close_popup(self) -> bool:
-        """Tenta fechar popup clicando Fechar"""
+    async def _try_close_popup_selectors(self) -> bool:
+        """Tenta fechar popup com seletores conhecidos"""
         close_selectors = [
             "button:has-text('Fechar')",
             ".modal button:has-text('Fechar')",
             ".modal-footer button:has-text('Fechar')",
-            ".close",
-            "button.close",
+            "button.close", ".close",
             "[aria-label='Close']",
             ".modal-header .close",
         ]
@@ -660,7 +645,10 @@ class BMGFlowExecutor:
             try:
                 element = await self.page.query_selector(sel)
                 if element and await element.is_visible():
-                    await element.click()
+                    if self.anti:
+                        await self.anti.human_click_element(self.page, sel)
+                    else:
+                        await element.click()
                     logger.info(f"  Popup fechado via: {sel}")
                     return True
             except Exception:
@@ -668,23 +656,67 @@ class BMGFlowExecutor:
         
         return False
 
+    async def _try_close_popup_intelligent(self) -> bool:
+        """Usa Vision + Rules para fechar popup desconhecido"""
+        try:
+            screenshot_bytes = await self.page.screenshot()
+            self.vision_calls += 1
+            
+            # Pedir para Vision analisar o popup
+            interpretation = await self.vision.interpret_screenshot(
+                screenshot_bytes,
+                context="popup no portal BMG",
+            )
+            
+            # Avaliar com motor de regras
+            evaluation = self.rules.evaluate_vision_result(interpretation)
+            
+            logger.info(
+                f"  Vision+Rules: {evaluation.reason} "
+                f"-> {evaluation.action.name}"
+            )
+            
+            # Executar acao do motor de regras
+            from ..rules.rule_engine import RuleAction
+            
+            if evaluation.action in (RuleAction.CLICK_FECHAR, RuleAction.DISMISS_POPUP):
+                return await self._try_close_popup_selectors()
+            elif evaluation.action == RuleAction.CLICK_CONFIRMAR:
+                return await self._safe_click_text("Confirmar")
+            elif evaluation.action == RuleAction.CLICK_OUTSIDE:
+                await self.page.click("body", position={"x": 10, "y": 10})
+                return True
+            elif evaluation.action == RuleAction.CLICK_PULAR:
+                return await self._safe_click_text("Pular")
+            elif evaluation.action in (RuleAction.SEND_TO_REVIEW, RuleAction.TAKE_SCREENSHOT):
+                await self._take_screenshot("unknown_popup")
+                logger.warning("  Popup nao reconhecido - screenshot salvo")
+                # Tentar fechar mesmo assim
+                return await self._try_close_popup_selectors()
+            elif evaluation.action == RuleAction.STOP_AND_LOG:
+                await self._take_screenshot("critical_popup")
+                logger.critical("  Popup CRITICO detectado!")
+                return False
+            
+            return False
+            
+        except Exception as e:
+            logger.warning(f"  Vision+Rules falhou: {e}")
+            return False
+
     # =========================================================================
-    # METODOS DE SUPORTE - EXTRACAO DE DADOS
+    # EXTRACAO DE DADOS
     # =========================================================================
 
     async def _extract_client_info(self) -> Dict[str, str]:
-        """Extrai nome e CPF do cliente da tela atual"""
+        """Extrai nome e CPF do cliente"""
         info = {"nome": "", "cpf": ""}
         
         try:
-            # Tentar extrair por seletores comuns
-            # CPF geralmente esta em input com label "CPF:"
+            # Tentar seletores DOM
             cpf_selectors = [
-                "input[id*='cpf']",
-                "input[name*='cpf']",
-                "//label[contains(text(),'CPF')]/following::input[1]",
+                "input[id*='cpf']", "input[name*='cpf']",
             ]
-            
             for sel in cpf_selectors:
                 try:
                     element = await self.page.query_selector(sel)
@@ -696,13 +728,9 @@ class BMGFlowExecutor:
                 except Exception:
                     continue
 
-            # Nome
             nome_selectors = [
-                "input[id*='nome']",
-                "input[name*='nome']",
-                "//label[contains(text(),'Nome')]/following::input[1]",
+                "input[id*='nome']", "input[name*='nome']",
             ]
-            
             for sel in nome_selectors:
                 try:
                     element = await self.page.query_selector(sel)
@@ -714,10 +742,16 @@ class BMGFlowExecutor:
                 except Exception:
                     continue
 
-            # Se nao conseguiu por seletores, tentar com Vision API
+            # Fallback: Vision API
             if not info["cpf"] or not info["nome"]:
                 logger.info("  Usando Vision API para extrair nome/CPF...")
-                info = await self._vision_extract_client_info()
+                screenshot = await self.page.screenshot()
+                self.vision_calls += 1
+                vision_info = await self.vision.extract_client_info(screenshot)
+                if not info["nome"] and vision_info.get("nome"):
+                    info["nome"] = vision_info["nome"]
+                if not info["cpf"] and vision_info.get("cpf"):
+                    info["cpf"] = vision_info["cpf"]
 
         except Exception as e:
             logger.error(f"Erro ao extrair info do cliente: {e}")
@@ -725,91 +759,63 @@ class BMGFlowExecutor:
         return info
 
     async def _check_simular_enabled(self) -> bool:
-        """
-        Verifica se o botao SIMULAR esta habilitado.
-        
-        HABILITADO = dados completos → pode simular
-        DESABILITADO = dados faltando → pular cliente
-        """
+        """Verifica se SIMULAR esta habilitado"""
         simular_selectors = [
-            "input[value='Simular']",
-            "button:has-text('Simular')",
+            "input[value='Simular']", "button:has-text('Simular')",
         ]
         
         for sel in simular_selectors:
             try:
                 element = await self.page.query_selector(sel)
                 if element:
-                    # Verificar atributo disabled
                     disabled = await element.get_attribute("disabled")
                     if disabled is not None:
                         return False
-                    
-                    # Verificar se esta visivel e clicavel
                     is_visible = await element.is_visible()
                     is_enabled = await element.is_enabled()
-                    
                     return is_visible and is_enabled
             except Exception:
                 continue
         
-        # Se nao encontrou o botao, usar Vision API
+        # Fallback: Vision API
         logger.info("  Usando Vision API para verificar SIMULAR...")
-        return await self._vision_check_simular()
+        screenshot = await self.page.screenshot()
+        self.vision_calls += 1
+        return await self.vision.check_simular_button(screenshot)
 
     async def _extract_products(self) -> List[ProductInfo]:
-        """
-        Extrai produtos da tela de resultado da simulacao.
-        
-        Produtos disponiveis tem formato:
-          [check] Nome do Produto
-                  Sub-tipo                    Valor
-                                              em Nx de Parcela    [Configurar]
-        """
+        """Extrai produtos da tela de simulacao"""
         products = []
         
         try:
-            # ESTRATEGIA 1: Usar Vision API (mais confiavel para este layout)
+            # ESTRATEGIA 1: Vision API (mais confiavel)
             logger.info("  Usando Vision API para extrair produtos...")
             screenshot_bytes = await self.page.screenshot()
+            self.vision_calls += 1
             
             vision_result = await self.vision.interpret_screenshot(
                 screenshot_bytes,
-                custom_prompt="""
-                Analise esta tela de "Simulação completa" do portal BMG.
-                
-                Extraia TODOS os produtos DISPONÍVEIS (com check verde).
-                Para cada produto, extraia:
-                1. nome: Nome do produto (ex: "Crédito na Conta")
-                2. sub_nome: Sub-tipo (ex: "Super Conta BMG - INSS") 
-                3. valor: Valor total (ex: "3.819,02")
-                4. parcelas: Parcelas (ex: "em 15x de 716,67")
-                
-                TAMBÉM extraia:
-                5. cliente_nome: Nome completo do cliente
-                6. cliente_cpf: CPF do cliente
-                
-                NÃO inclua produtos da seção "Produtos Indisponíveis".
-                
-                Retorne JSON:
-                {
-                    "cliente_nome": "...",
-                    "cliente_cpf": "...",
-                    "produtos": [
-                        {
-                            "nome": "...",
-                            "sub_nome": "...",
-                            "valor": "...",
-                            "parcelas": "..."
-                        }
-                    ]
-                }
-                """
+                custom_prompt="""Analise esta tela de "Simulacao completa" do portal BMG.
+
+Extraia TODOS os produtos DISPONIVEIS (com check verde ou que mostram valores).
+Para cada produto, extraia:
+1. nome: Nome do produto (ex: "Credito na Conta")
+2. sub_nome: Sub-tipo (ex: "Super Conta BMG - INSS")
+3. valor: Valor total (ex: "3.819,02")
+4. parcelas: Parcelas (ex: "em 15x de 716,67")
+
+NAO inclua produtos da secao "Produtos Indisponiveis".
+NAO invente valores.
+
+Retorne JSON:
+{
+    "produtos": [
+        {"nome": "...", "sub_nome": "...", "valor": "...", "parcelas": "..."}
+    ]
+}""",
             )
             
-            if vision_result and hasattr(vision_result, 'raw_response'):
-                # Parsear resposta da Vision API
-                import json
+            if vision_result and vision_result.raw_response:
                 try:
                     data = json.loads(vision_result.raw_response)
                     for p in data.get("produtos", []):
@@ -821,19 +827,16 @@ class BMGFlowExecutor:
                         valor_fmt = f"{valor} {parcelas}".strip()
                         
                         products.append(ProductInfo(
-                            nome=nome,
-                            sub_nome=sub,
-                            full_name=full,
-                            valor=valor,
-                            parcelas=parcelas,
+                            nome=nome, sub_nome=sub, full_name=full,
+                            valor=valor, parcelas=parcelas,
                             valor_formatado=valor_fmt,
                         ))
                 except json.JSONDecodeError:
                     logger.warning("  Falha ao parsear JSON da Vision API")
             
-            # ESTRATEGIA 2: Fallback - extrair por regex do texto da pagina
+            # ESTRATEGIA 2: Fallback regex
             if not products:
-                logger.info("  Fallback: extraindo por texto da pagina...")
+                logger.info("  Fallback: extraindo por regex...")
                 products = await self._extract_products_from_text()
 
         except Exception as e:
@@ -842,33 +845,25 @@ class BMGFlowExecutor:
         return products
 
     async def _extract_products_from_text(self) -> List[ProductInfo]:
-        """Extrai produtos do texto da pagina usando regex"""
+        """Extrai produtos do texto da pagina via regex"""
         products = []
         page_text = await self._get_page_text()
         
-        # Pattern: "Valor em Nx de Parcela"
         pattern = r'(\d{1,3}(?:\.\d{3})*,\d{2})\s*em\s*(\d+x\s*de\s*\d{1,3}(?:\.\d{3})*,\d{2})'
         matches = re.finditer(pattern, page_text)
+        
+        known_products = [
+            "Crédito na Conta", "Credito na Conta",
+            "Super Conta BMG", "Cartão BMG",
+            "Antecipação em Conta", "CNC",
+        ]
         
         for match in matches:
             valor = match.group(1)
             parcelas = f"em {match.group(2)}"
-            valor_fmt = f"{valor} {parcelas}"
             
-            # Tentar encontrar nome do produto proximo
-            # (texto antes do valor na pagina)
             start = max(0, match.start() - 200)
             context = page_text[start:match.start()]
-            
-            # Procurar nomes de produtos conhecidos no contexto
-            known_products = [
-                "Crédito na Conta",
-                "Credito na Conta",
-                "Super Conta BMG",
-                "Cartão BMG",
-                "Antecipação em Conta",
-                "CNC",
-            ]
             
             product_name = "Produto Desconhecido"
             for kp in known_products:
@@ -877,61 +872,54 @@ class BMGFlowExecutor:
                     break
             
             products.append(ProductInfo(
-                nome=product_name,
-                sub_nome="",
-                full_name=product_name,
-                valor=valor,
+                nome=product_name, sub_nome="",
+                full_name=product_name, valor=valor,
                 parcelas=parcelas,
-                valor_formatado=valor_fmt,
+                valor_formatado=f"{valor} {parcelas}",
             ))
         
         return products
 
     # =========================================================================
-    # METODOS DE SUPORTE - DESISTIR
+    # DESISTIR
     # =========================================================================
 
     async def _click_desistir(self) -> bool:
-        """
-        Clica DESISTIR e confirma no dialog.
-        Volta para tela de baldes.
-        """
+        """Clica DESISTIR e confirma dialog"""
         try:
-            # Clicar DESISTIR
             await self._human_delay(300, 600)
-            clicked = await self._safe_click_text("Desistir")
+            
+            clicked = False
+            for sel in ["input[value='Desistir']", "button:has-text('Desistir')"]:
+                if await self._safe_click(sel, timeout=5000):
+                    clicked = True
+                    break
             
             if not clicked:
-                clicked = await self._safe_click(
-                    "input[value='Desistir'], button:has-text('Desistir')"
-                )
+                clicked = await self._safe_click_text("Desistir")
             
             if not clicked:
                 logger.error("Nao encontrou botao DESISTIR")
                 return False
 
-            # Esperar dialog "Finalizar Atendimento"
+            # Esperar dialog de confirmacao
             await asyncio.sleep(1)
             
             page_text = await self._get_page_text()
-            if "Finalizar Atendimento" in page_text or "deseja desistir" in page_text:
+            if any(t in page_text for t in ["Finalizar Atendimento", "deseja desistir"]):
                 logger.info("  Dialog 'Finalizar Atendimento' detectado")
-                
-                # Clicar CONFIRMAR
                 await self._human_delay(300, 500)
-                confirmed = await self._safe_click_text("Confirmar")
                 
+                confirmed = await self._safe_click_text("Confirmar")
                 if confirmed:
                     logger.info("  Desistencia confirmada")
-                    await asyncio.sleep(2)  # Esperar voltar pra tela de baldes
+                    await asyncio.sleep(2)
                     return True
                 else:
-                    logger.warning("  Nao encontrou botao Confirmar")
-                    # Tentar fechar o dialog
+                    logger.warning("  Nao encontrou Confirmar")
                     await self._safe_click_text("Fechar")
                     return False
             
-            # Se nao apareceu dialog, pode ter ido direto
             await asyncio.sleep(1)
             return True
 
@@ -940,77 +928,30 @@ class BMGFlowExecutor:
             return False
 
     # =========================================================================
-    # METODOS DE SUPORTE - VISION API
+    # VISION API HELPERS
     # =========================================================================
 
     async def _vision_find_and_click(self, target_text: str) -> bool:
         """Usa Vision API para encontrar e clicar em elemento"""
         try:
             screenshot = await self.page.screenshot()
-            interpretation = await self.vision.interpret_screenshot(
-                screenshot,
-                custom_prompt=f"""
-                Procure na tela o botao ou link com texto "{target_text}".
-                Retorne as coordenadas (x, y) do centro do elemento.
-                Formato JSON: {{"found": true, "x": 500, "y": 300}}
-                Se nao encontrar: {{"found": false}}
-                """
-            )
+            self.vision_calls += 1
             
-            if interpretation and hasattr(interpretation, 'raw_response'):
-                import json
-                data = json.loads(interpretation.raw_response)
-                if data.get("found"):
-                    x = data.get("x", 0)
-                    y = data.get("y", 0)
+            element_data = await self.vision.find_element(screenshot, target_text)
+            
+            if element_data and element_data.get("found"):
+                x = element_data.get("x", 0)
+                y = element_data.get("y", 0)
+                
+                if self.anti:
+                    await self.anti.human_click(self.page, x, y)
+                else:
                     await self.page.mouse.click(x, y)
-                    logger.info(f"  Vision API clicou em ({x}, {y}) para '{target_text}'")
-                    return True
+                
+                logger.info(f"  Vision clicou em ({x}, {y}) para '{target_text}'")
+                return True
         except Exception as e:
-            logger.warning(f"  Vision API find_and_click falhou: {e}")
-        
-        return False
-
-    async def _vision_extract_client_info(self) -> Dict[str, str]:
-        """Usa Vision API para extrair nome e CPF da tela"""
-        try:
-            screenshot = await self.page.screenshot()
-            interpretation = await self.vision.interpret_screenshot(
-                screenshot,
-                custom_prompt="""
-                Extraia o NOME e CPF do cliente desta tela.
-                O nome esta no campo "Nome:" e o CPF no campo "CPF:".
-                Retorne JSON: {"nome": "NOME COMPLETO", "cpf": "000.000.000-00"}
-                """
-            )
-            
-            if interpretation and hasattr(interpretation, 'raw_response'):
-                import json
-                return json.loads(interpretation.raw_response)
-        except Exception:
-            pass
-        
-        return {"nome": "", "cpf": ""}
-
-    async def _vision_check_simular(self) -> bool:
-        """Usa Vision API para verificar se SIMULAR esta habilitado"""
-        try:
-            screenshot = await self.page.screenshot()
-            interpretation = await self.vision.interpret_screenshot(
-                screenshot,
-                custom_prompt="""
-                Observe o botao SIMULAR no canto inferior direito.
-                Ele esta HABILITADO (cor laranja brilhante) ou DESABILITADO (cinza/apagado)?
-                Retorne JSON: {"simular_enabled": true} ou {"simular_enabled": false}
-                """
-            )
-            
-            if interpretation and hasattr(interpretation, 'raw_response'):
-                import json
-                data = json.loads(interpretation.raw_response)
-                return data.get("simular_enabled", False)
-        except Exception:
-            pass
+            logger.warning(f"  Vision find_and_click falhou: {e}")
         
         return False
 
@@ -1025,17 +966,34 @@ class BMGFlowExecutor:
             await self.page.reload(wait_until="networkidle")
             await asyncio.sleep(3)
             
-            # Verificar se ainda esta logado
             current_url = self.page.url
             if "cas/login" in current_url:
                 logger.warning("RECOVERY: Sessao expirou - refazendo login")
                 self.is_logged_in = False
-                await self.execute_login()
-                await self.skip_biometric()
+                if await self.execute_login():
+                    await self.skip_biometric()
+                else:
+                    logger.critical("RECOVERY: Re-login falhou!")
             else:
                 logger.info("RECOVERY: Pagina recarregada, sessao ativa")
         except Exception as e:
             logger.error(f"RECOVERY falhou: {e}")
+
+    async def _recovery_full(self, nivel_1: str, nivel_2: str) -> bool:
+        """Recovery completo: reload + re-login + re-selecionar balde"""
+        logger.warning("RECOVERY COMPLETO iniciado...")
+        try:
+            await self._recovery_reload()
+            if self.is_logged_in:
+                return await self.select_balde(nivel_1, nivel_2)
+            else:
+                if await self.execute_login():
+                    await self.skip_biometric()
+                    return await self.select_balde(nivel_1, nivel_2)
+            return False
+        except Exception as e:
+            logger.critical(f"RECOVERY COMPLETO falhou: {e}")
+            return False
 
     # =========================================================================
     # EXECUCAO DA SESSAO COMPLETA
@@ -1047,20 +1005,10 @@ class BMGFlowExecutor:
         nivel_2: str = "CNC Novo",
         max_clients: int = 100,
     ) -> Dict[str, Any]:
-        """
-        Executa sessao completa de ativacao de leads.
-        
-        Args:
-            nivel_1: Balde principal
-            nivel_2: Sub-balde
-            max_clients: Maximo de clientes para processar
-            
-        Returns:
-            Dict com estatisticas da sessao
-        """
+        """Executa sessao completa de ativacao de leads"""
         logger.info("=" * 80)
         logger.info("INICIANDO SESSAO DE ATIVACAO DE LEADS")
-        logger.info(f"Balde: {nivel_1} → {nivel_2}")
+        logger.info(f"Balde: {nivel_1} -> {nivel_2}")
         logger.info(f"Max clientes: {max_clients}")
         logger.info("=" * 80)
 
@@ -1080,7 +1028,7 @@ class BMGFlowExecutor:
             if not await self.select_balde(nivel_1, nivel_2):
                 return {"error": "Falha ao selecionar balde", "results": []}
 
-            # FASE 4-8: Loop de processamento de clientes
+            # FASE 4-8: Loop de processamento
             for client_num in range(1, max_clients + 1):
                 logger.info(f"\n{'#' * 60}")
                 logger.info(f"  CLIENTE {client_num}/{max_clients}")
@@ -1089,15 +1037,16 @@ class BMGFlowExecutor:
                 # Verificar sessao
                 if self._check_session_expiry():
                     logger.warning("Sessao proxima de expirar - refazendo login")
-                    await self.execute_login()
-                    await self.skip_biometric()
-                    await self.select_balde(nivel_1, nivel_2)
+                    self.is_logged_in = False
+                    if not await self._recovery_full(nivel_1, nivel_2):
+                        logger.critical("Recovery de sessao falhou!")
+                        break
 
                 # Processar cliente
                 result = await self.process_current_client()
                 results.append(result)
 
-                # Escrever no Excel se teve dados
+                # Escrever no Excel
                 if result.success and result.produtos:
                     from .excel_manager import ClientData
                     
@@ -1120,19 +1069,24 @@ class BMGFlowExecutor:
                 # Pausa entre clientes
                 await self._human_delay(1000, 3000)
 
+                # Acao humana aleatoria
+                if self.anti:
+                    await self.anti.maybe_do_something_human(self.page)
+
                 # Log de progresso
                 logger.info(
                     f"  Progresso: {self.clients_processed} processados, "
                     f"{self.clients_success} sucesso, "
                     f"{self.clients_skipped} pulados, "
-                    f"{self.clients_error} erros"
+                    f"{self.clients_error} erros, "
+                    f"{self.vision_calls} chamadas Vision"
                 )
 
-                # Verificar se precisa re-selecionar balde
-                # (apos DESISTIR, volta pra tela de baldes)
+                # Re-selecionar balde se necessario
                 page_text = await self._get_page_text()
-                if "Escolha uma base" in page_text or "Atendimento" in page_text:
-                    # Precisa selecionar balde novamente
+                if "Escolha uma base" in page_text or (
+                    "Atendimento" in page_text and "Simulação" not in page_text
+                ):
                     logger.info("  Re-selecionando balde...")
                     if not await self.select_balde(nivel_1, nivel_2):
                         logger.error("  Falha ao re-selecionar balde")
@@ -1150,7 +1104,8 @@ class BMGFlowExecutor:
             "success": self.clients_success,
             "skipped": self.clients_skipped,
             "errors": self.clients_error,
-            "balde": f"{nivel_1} → {nivel_2}",
+            "vision_calls": self.vision_calls,
+            "balde": f"{nivel_1} -> {nivel_2}",
             "results": results,
         }
 
@@ -1161,6 +1116,7 @@ class BMGFlowExecutor:
         logger.info(f"  Sucesso: {summary['success']}")
         logger.info(f"  Pulados: {summary['skipped']}")
         logger.info(f"  Erros: {summary['errors']}")
+        logger.info(f"  Vision calls: {summary['vision_calls']}")
         logger.info("=" * 80)
 
         return summary

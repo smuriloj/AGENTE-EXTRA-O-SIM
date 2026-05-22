@@ -1,28 +1,26 @@
 """
 =============================================================================
-  EXTRATOR CNC - Script Principal
+  EXTRATOR CNC - Script Principal (PRODUCAO)
 =============================================================================
-  Execute este arquivo para iniciar o agente de ativação de leads.
+  Execute este arquivo para iniciar o agente de ativacao de leads.
   
   USO:
   ====
+  cd agent_python
   python run_agent.py
+  
+  OU com variaveis de ambiente:
+  OPENAI_API_KEY=sk-... python run_agent.py
+  
+  OU com arquivo .env:
+  (crie .env na pasta agent_python com as variaveis)
   
   PRE-REQUISITOS:
   ===============
-  1. pip install playwright openpyxl openai
+  1. pip install -r requirements.txt
   2. playwright install chromium
-  3. Configurar OPENAI_API_KEY (variavel de ambiente ou .env)
+  3. Configurar OPENAI_API_KEY
   4. Ter o arquivo BALDES.xlsx no caminho correto
-  
-  CONFIGURACAO:
-  =============
-  Edite as variaveis abaixo ou use variaveis de ambiente:
-  - OPENAI_API_KEY: Chave da API OpenAI
-  - BALDES_PATH: Caminho para o arquivo BALDES.xlsx
-  - HEADLESS: True/False (False = ver navegador)
-  - MAX_CLIENTS: Maximo de clientes por sessao
-  
 =============================================================================
 """
 
@@ -31,6 +29,22 @@ import logging
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
+
+# Garantir que o diretorio de logs existe ANTES de configurar logging
+Path("agent_python/logs").mkdir(parents=True, exist_ok=True)
+Path("agent_python/screenshots").mkdir(parents=True, exist_ok=True)
+
+# Carregar .env se existir
+try:
+    from dotenv import load_dotenv
+    env_path = Path("agent_python/.env")
+    if env_path.exists():
+        load_dotenv(env_path)
+    elif Path(".env").exists():
+        load_dotenv()
+except ImportError:
+    pass  # python-dotenv nao instalado, usar variaveis de ambiente
 
 # Configurar logging
 logging.basicConfig(
@@ -42,6 +56,7 @@ logging.basicConfig(
         logging.FileHandler(
             f"agent_python/logs/session_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log",
             mode="w",
+            encoding="utf-8",
         ),
     ],
 )
@@ -58,8 +73,8 @@ CONFIG = {
         "https://portalfranqueado.help.com.br/cas/login"
         "?service=https%3A%2F%2Fdnabmg.help.com.br%2Flogin%2Fcas"
     ),
-    "username": "046960.195-78",
-    "password": "Pedro2801**",
+    "username": os.environ.get("BMG_USERNAME", "046960.195-78"),
+    "password": os.environ.get("BMG_PASSWORD", "Pedro2801**"),
     
     # OpenAI
     "openai_api_key": os.environ.get("OPENAI_API_KEY", ""),
@@ -67,128 +82,166 @@ CONFIG = {
     # Excel
     "baldes_path": os.environ.get(
         "BALDES_PATH",
-        r"C:\Users\Sergio - SOB\Desktop\baldes de cnc\BALDES.xlsx"
+        str(Path.home() / "Desktop" / "baldes de cnc" / "BALDES.xlsx")
     ),
     
     # Balde a processar
-    "balde_nivel_1": "Crédito na Conta",
-    "balde_nivel_2": "CNC Novo",
+    "balde_nivel_1": os.environ.get("BALDE_NIVEL_1", "Crédito na Conta"),
+    "balde_nivel_2": os.environ.get("BALDE_NIVEL_2", "CNC Novo"),
     
     # Limites
     "max_clients": int(os.environ.get("MAX_CLIENTS", "100")),
-    "max_session_minutes": 85,
+    "max_session_minutes": int(os.environ.get("MAX_SESSION_MINUTES", "85")),
     
     # Navegador
     "headless": os.environ.get("HEADLESS", "false").lower() == "true",
-    "slow_mo": 50,  # ms entre acoes do Playwright
+    "slow_mo": int(os.environ.get("SLOW_MO", "50")),
     
     # Screenshots
     "screenshot_dir": "agent_python/screenshots",
     
     # Modo
-    "mode": "supervised",  # "supervised" ou "autonomous"
+    "mode": os.environ.get("AGENT_MODE", "supervised"),
 }
+
+
+def print_banner():
+    """Exibe banner de inicio"""
+    banner = """
+╔══════════════════════════════════════════════════════════════╗
+║                                                              ║
+║   ███████╗██╗  ██╗████████╗██████╗  █████╗ ████████╗ ██████╗ ║
+║   ██╔════╝╚██╗██╔╝╚══██╔══╝██╔══██╗██╔══██╗╚══██╔══╝██╔═══╝ ║
+║   █████╗   ╚███╔╝    ██║   ██████╔╝███████║   ██║   ██║     ║
+║   ██╔══╝   ██╔██╗    ██║   ██╔══██╗██╔══██║   ██║   ██║     ║
+║   ███████╗██╔╝ ██╗   ██║   ██║  ██║██║  ██║   ██║   ╚██████╗║
+║   ╚══════╝╚═╝  ╚═╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝    ╚═════╝║
+║                                                              ║
+║          EXTRATOR CNC - Agente de Ativacao de Leads          ║
+║          Portal BMG (portalfranqueado.help.com.br)           ║
+║                                                              ║
+╚══════════════════════════════════════════════════════════════╝
+"""
+    print(banner)
 
 
 async def main():
     """Funcao principal - executa o agente"""
+    print_banner()
     
-    logger.info("=" * 80)
-    logger.info("  EXTRATOR CNC - Agente de Ativação de Leads")
-    logger.info(f"  Inicio: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
-    logger.info(f"  Modo: {CONFIG['mode']}")
-    logger.info(f"  Balde: {CONFIG['balde_nivel_1']} → {CONFIG['balde_nivel_2']}")
-    logger.info(f"  Max clientes: {CONFIG['max_clients']}")
-    logger.info(f"  Headless: {CONFIG['headless']}")
-    logger.info("=" * 80)
+    logger.info(f"Inicio: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
+    logger.info(f"Modo: {CONFIG['mode']}")
+    logger.info(f"Balde: {CONFIG['balde_nivel_1']} -> {CONFIG['balde_nivel_2']}")
+    logger.info(f"Max clientes: {CONFIG['max_clients']}")
+    logger.info(f"Headless: {CONFIG['headless']}")
+    logger.info(f"Sessao max: {CONFIG['max_session_minutes']} min")
 
-    # Validar configuracao
-    if not CONFIG["openai_api_key"]:
+    # Validar OpenAI API key
+    has_api_key = bool(CONFIG["openai_api_key"])
+    if not has_api_key:
         logger.warning(
-            "OPENAI_API_KEY nao configurada! "
+            "⚠ OPENAI_API_KEY nao configurada! "
             "O agente funcionara sem Vision API (modo degradado)."
         )
         logger.warning("Configure: export OPENAI_API_KEY='sk-...'")
+    else:
+        logger.info(f"OpenAI API key: ...{CONFIG['openai_api_key'][-8:]}")
 
-    # Criar diretorios
-    os.makedirs("agent_python/screenshots", exist_ok=True)
-    os.makedirs("agent_python/logs", exist_ok=True)
+    # Validar caminho do Excel
+    baldes_path = CONFIG["baldes_path"]
+    if not os.path.exists(baldes_path):
+        logger.warning(f"⚠ BALDES.xlsx nao encontrado em: {baldes_path}")
+        logger.info("O agente criara um novo arquivo automaticamente.")
 
     try:
-        # Importar modulos
+        # =====================================================
+        # IMPORTAR MODULOS
+        # =====================================================
         from playwright.async_api import async_playwright
         from modules.vision_module import VisionModule
         from modules.excel_manager import ExcelManager
         from modules.bmg_flow_executor import BMGFlowExecutor
+        from modules.anti_detection import AntiDetection, HumanProfile
         from rules.rule_engine import RuleEngine
 
-        # Inicializar Excel
+        # =====================================================
+        # INICIALIZAR EXCEL
+        # =====================================================
         logger.info("Inicializando Excel...")
-        excel = ExcelManager(CONFIG["baldes_path"])
+        excel = ExcelManager(baldes_path)
         
-        # Criar backup antes de modificar
-        if os.path.exists(CONFIG["baldes_path"]):
+        if os.path.exists(baldes_path):
             backup_path = excel.create_backup()
-            logger.info(f"Backup do Excel: {backup_path}")
+            logger.info(f"Backup: {backup_path}")
 
         existing_cpfs = excel.get_existing_cpfs()
-        logger.info(f"CPFs existentes no Excel: {len(existing_cpfs)}")
+        logger.info(f"CPFs existentes: {len(existing_cpfs)}")
 
-        # Inicializar Vision Module
+        # =====================================================
+        # INICIALIZAR VISION MODULE
+        # =====================================================
         vision = VisionModule(api_key=CONFIG["openai_api_key"])
 
-        # Inicializar Rule Engine
+        # =====================================================
+        # INICIALIZAR RULE ENGINE
+        # =====================================================
         rules = RuleEngine()
+        stats = rules.get_stats()
+        logger.info(
+            f"Motor de regras: {stats['total_rules']} regras "
+            f"({stats['bmg_rules']} BMG-especificas)"
+        )
 
-        # Inicializar Playwright
+        # =====================================================
+        # INICIALIZAR ANTI-DETECCAO
+        # =====================================================
+        profile = HumanProfile(
+            typing_speed_wpm=45,
+            typing_variance=0.3,
+            mouse_speed=1.0,
+            pause_between_actions=(0.5, 2.0),
+            error_probability=0.01,
+        )
+        anti = AntiDetection(profile=profile)
+
+        # =====================================================
+        # INICIALIZAR PLAYWRIGHT COM ANTI-DETECCAO
+        # =====================================================
         logger.info("Iniciando navegador Chrome...")
         async with async_playwright() as p:
-            # Lancar Chrome (nao headless para reCAPTCHA v3)
+            # Lancar Chrome
             browser = await p.chromium.launch(
                 headless=CONFIG["headless"],
                 slow_mo=CONFIG["slow_mo"],
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                ],
+                args=anti.get_browser_args(),
             )
 
-            # Criar contexto com configuracoes anti-deteccao
-            context = await browser.new_context(
-                viewport={"width": 1366, "height": 768},
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
-                locale="pt-BR",
-                timezone_id="America/Sao_Paulo",
-                extra_http_headers={
-                    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
-                },
-                ignore_https_errors=True,
-            )
+            # Criar contexto com anti-deteccao
+            context_opts = anti.get_context_options()
+            context_opts["ignore_https_errors"] = True
+            context = await browser.new_context(**context_opts)
 
-            # Remover flag webdriver (anti-deteccao)
-            await context.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', {
-                    get: () => undefined
-                });
-            """)
+            # Injetar script anti-deteccao
+            await context.add_init_script(anti.get_init_script())
 
             page = await context.new_page()
+            logger.info("Navegador iniciado com anti-deteccao")
 
-            # Criar executor de fluxo
+            # =====================================================
+            # CRIAR EXECUTOR DE FLUXO
+            # =====================================================
             flow = BMGFlowExecutor(
                 page=page,
                 vision_module=vision,
                 excel_manager=excel,
                 rule_engine=rules,
                 config=CONFIG,
+                anti_detection=anti,
             )
 
+            # =====================================================
             # EXECUTAR SESSAO!
+            # =====================================================
             logger.info("\n" + "=" * 80)
             logger.info("  INICIANDO SESSAO DE ATIVACAO")
             logger.info("=" * 80 + "\n")
@@ -199,7 +252,9 @@ async def main():
                 max_clients=CONFIG["max_clients"],
             )
 
-            # Exibir resumo
+            # =====================================================
+            # EXIBIR RESUMO
+            # =====================================================
             logger.info("\n" + "=" * 80)
             logger.info("  RESUMO DA SESSAO")
             logger.info("=" * 80)
@@ -208,20 +263,29 @@ async def main():
             logger.info(f"  Sucesso: {summary.get('success', 0)}")
             logger.info(f"  Pulados (incompletos): {summary.get('skipped', 0)}")
             logger.info(f"  Erros: {summary.get('errors', 0)}")
-            logger.info(f"  Excel atualizado: {CONFIG['baldes_path']}")
+            logger.info(f"  Vision API calls: {summary.get('vision_calls', 0)}")
+            logger.info(f"  Excel: {baldes_path}")
+            
+            # Estatisticas do Vision
+            vision_stats = vision.get_stats()
+            logger.info(f"  Vision tokens: {vision_stats['total_tokens']}")
+            logger.info(f"  Vision custo estimado: ${vision_stats['estimated_cost_usd']}")
             logger.info("=" * 80)
 
             # Fechar navegador
             await browser.close()
+            logger.info("Navegador fechado")
 
     except ImportError as e:
         logger.error(f"Modulo nao encontrado: {e}")
-        logger.error("Instale: pip install playwright openpyxl openai")
+        logger.error("Instale: pip install -r requirements.txt")
         logger.error("Depois: playwright install chromium")
+        sys.exit(1)
     except KeyboardInterrupt:
-        logger.info("\nAgente interrompido pelo usuario (Ctrl+C)")
+        logger.info("\n⚠ Agente interrompido pelo usuario (Ctrl+C)")
     except Exception as e:
         logger.critical(f"Erro fatal: {e}", exc_info=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
