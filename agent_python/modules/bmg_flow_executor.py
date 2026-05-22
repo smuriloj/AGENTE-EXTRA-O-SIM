@@ -34,6 +34,7 @@ import logging
 import random
 import re
 import os
+import unicodedata
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -653,11 +654,180 @@ class BMGFlowExecutor:
     # FASE 3: SELECIONAR BALDE
     # =========================================================================
 
+    async def _click_element_by_text_js(self, search_text: str, timeout: int = 3) -> bool:
+        """Busca e clica em elemento por texto usando JS com normalizacao de acentos.
+        
+        Usa normalize('NFD') para comparar textos sem acentos, resolvendo o
+        problema 'Credito na Conta' vs 'Crédito na Conta'.
+        """
+        try:
+            js_result = await self.page.evaluate("""
+                (searchText) => {
+                    // Funcao para normalizar acentos
+                    const normalize = (s) => s.normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '')
+                        .toLowerCase()
+                        .trim();
+                    
+                    const target = normalize(searchText);
+                    
+                    // Buscar em todos os elementos relevantes
+                    const tags = 'td, th, span, a, div, li, label, p, button, input';
+                    const elements = document.querySelectorAll(tags);
+                    
+                    // Coletar matches com tamanho do texto (menor = mais especifico)
+                    const matches = [];
+                    for (const el of elements) {
+                        const rawText = (el.textContent || el.value || '').trim();
+                        const normText = normalize(rawText);
+                        
+                        if (normText.includes(target) && el.offsetWidth > 0 && el.offsetHeight > 0) {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width > 5 && rect.height > 5 && rect.y > 0 && rect.y < window.innerHeight) {
+                                matches.push({
+                                    x: Math.round(rect.x + rect.width / 2),
+                                    y: Math.round(rect.y + rect.height / 2),
+                                    tag: el.tagName.toLowerCase(),
+                                    text: rawText.substring(0, 60),
+                                    textLen: rawText.length,
+                                    w: Math.round(rect.width),
+                                    h: Math.round(rect.height),
+                                });
+                            }
+                        }
+                    }
+                    
+                    if (matches.length === 0) return { found: false, matches: [] };
+                    
+                    // Ordenar: preferir elemento mais especifico (texto mais curto)
+                    matches.sort((a, b) => a.textLen - b.textLen);
+                    
+                    return {
+                        found: true,
+                        total: matches.length,
+                        best: matches[0],
+                        all: matches.slice(0, 5),
+                    };
+                }
+            """, search_text)
+            
+            if js_result and js_result.get("found"):
+                best = js_result["best"]
+                logger.info(
+                    f"  JS encontrou '{search_text}': tag={best['tag']} "
+                    f"text='{best['text']}' em ({best['x']},{best['y']}) "
+                    f"[{js_result['total']} matches]"
+                )
+                x, y = best["x"], best["y"]
+                if self.anti:
+                    await self.anti.human_click(self.page, x, y)
+                else:
+                    await self.page.mouse.click(x, y)
+                return True
+            else:
+                logger.info(f"  JS nao encontrou '{search_text}'")
+                return False
+                
+        except Exception as e:
+            logger.warning(f"  JS busca '{search_text}' falhou: {e}")
+            return False
+
+    async def _diagnose_page_elements(self) -> None:
+        """Loga todos os textos clicaveis visiveis na pagina para diagnostico."""
+        try:
+            elements = await self.page.evaluate("""
+                () => {
+                    const results = [];
+                    const tags = 'td, th, span, a, button, input, li';
+                    const elements = document.querySelectorAll(tags);
+                    for (const el of elements) {
+                        const text = (el.textContent || el.value || '').trim();
+                        if (text && text.length > 1 && text.length < 80 
+                            && el.offsetWidth > 0 && el.offsetHeight > 0) {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.y > 0 && rect.y < window.innerHeight) {
+                                results.push({
+                                    tag: el.tagName.toLowerCase(),
+                                    text: text.substring(0, 60),
+                                    x: Math.round(rect.x),
+                                    y: Math.round(rect.y),
+                                    w: Math.round(rect.width),
+                                    h: Math.round(rect.height),
+                                });
+                            }
+                        }
+                    }
+                    // Ordenar por Y (de cima para baixo)
+                    results.sort((a, b) => a.y - b.y);
+                    return results.slice(0, 40);
+                }
+            """)
+            
+            logger.info(f"  === DIAGNOSTICO: {len(elements)} elementos visiveis ===")
+            for el in elements:
+                logger.info(
+                    f"    [{el['tag']:6}] ({el['x']:4},{el['y']:4}) "
+                    f"{el['w']:3}x{el['h']:3} | {el['text']}"
+                )
+        except Exception as e:
+            logger.warning(f"  Diagnostico falhou: {e}")
+
+    async def _vision_find_and_click_balde(self, target: str) -> bool:
+        """Vision especializada para encontrar balde na tela do portal BMG."""
+        try:
+            screenshot = await self.page.screenshot()
+            self.vision_calls += 1
+            
+            prompt = f"""Voce esta olhando a tela de ATENDIMENTO do portal BMG (dnabmg.help.com.br).
+            
+A tela mostra uma tabela/lista de "baldes" (categorias de produtos) no lado esquerdo.
+Os baldes sao linhas clicaveis como: "Crédito na Conta", "Cartão", "Antecipação", etc.
+
+TAREFA: Encontre o balde com texto "{target}" (pode estar com ou sem acentos).
+
+Retorne as coordenadas (x, y) do CENTRO do texto "{target}" na tela.
+As coordenadas devem ser em PIXELS relativos ao canto superior esquerdo da janela.
+
+Retorne JSON:
+{{
+    "found": true/false,
+    "x": 200,
+    "y": 350,
+    "element_text": "texto exato que voce ve"
+}}
+
+IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
+            
+            result = await self.vision.interpret_screenshot(
+                screenshot, custom_prompt=prompt
+            )
+            
+            if result.raw_response:
+                data = json.loads(result.raw_response)
+                if data.get("found"):
+                    x, y = data["x"], data["y"]
+                    logger.info(
+                        f"  Vision encontrou balde '{target}' em ({x},{y}) "
+                        f"text='{data.get('element_text', '?')}'"
+                    )
+                    if self.anti:
+                        await self.anti.human_click(self.page, x, y)
+                    else:
+                        await self.page.mouse.click(x, y)
+                    return True
+        except Exception as e:
+            logger.warning(f"  Vision balde falhou: {e}")
+        return False
+
     async def select_balde(self, nivel_1: str, nivel_2: str) -> bool:
         """Seleciona balde no menu lateral.
         
         O portal BMG exibe uma tela com tabela de 'baldes' (categorias)
         que o usuario precisa expandir e selecionar.
+        
+        NOTA: O portal usa acentos (ex: 'Crédito na Conta') mas o .env
+        pode ter sem acentos (ex: 'Credito na Conta'). A busca JS
+        normaliza acentos automaticamente.
         """
         logger.info("=" * 60)
         logger.info(f"FASE 3: SELECIONAR BALDE: {nivel_1} -> {nivel_2}")
@@ -667,17 +837,9 @@ class BMGFlowExecutor:
             # Screenshot para debug antes de comecar
             await self._take_screenshot("balde_before")
             
-            # Diagnostico: log URL + texto parcial da pagina
+            # Diagnostico: log URL + texto parcial
             current_url = self.page.url
             logger.info(f"  URL atual: {current_url[:80]}")
-            
-            try:
-                page_text = await self._get_page_text()
-                # Pegar primeiros 300 chars para diagnostico
-                snippet = page_text[:300].replace('\n', ' ').strip()
-                logger.info(f"  Texto pagina (inicio): {snippet[:150]}...")
-            except Exception:
-                page_text = ""
             
             # Se ainda nao esta no portal, esperar
             if "dnabmg.help.com.br" not in current_url:
@@ -695,20 +857,18 @@ class BMGFlowExecutor:
                     except Exception as e:
                         logger.error(f"  Navegacao direta falhou: {e}")
             
-            # Esperar qualquer elemento da tela de atendimento (mais robusto)
+            # Esperar tela de atendimento carregar
             logger.info("Esperando tela de atendimento...")
             atendimento_ready = False
             
-            for wait_attempt in range(15):  # 15s max
+            for wait_attempt in range(15):
                 try:
                     page_text = await self._get_page_text()
                     page_lower = page_text.lower()
                     
-                    # Verificar se a tela de atendimento/baldes esta visivel
                     if any(x in page_lower for x in [
                         "base de clientes", "atendimento",
-                        nivel_1.lower(), "escolha uma base",
-                        "crédito na conta", "credito na conta",
+                        "escolha uma base", "crédito", "credito",
                     ]):
                         logger.info(f"  Tela de atendimento detectada (tentativa {wait_attempt+1})")
                         atendimento_ready = True
@@ -719,176 +879,105 @@ class BMGFlowExecutor:
             
             if not atendimento_ready:
                 logger.warning("Tela de atendimento nao detectada por texto")
-                logger.info("  Tentando prosseguir mesmo assim...")
                 await self._take_screenshot("balde_atendimento_not_found")
+            
+            # DIAGNOSTICO: mapear todos os elementos visiveis
+            await self._diagnose_page_elements()
             
             await self._human_delay(500, 1000)
 
-            # 3.1 Clicar no balde nivel 1
+            # 3.1 Clicar no balde nivel 1 (com normalizacao de acentos)
             logger.info(f"Clicando no balde: '{nivel_1}'")
+            
+            # Variantes com/sem acento
+            nivel_1_variants = [nivel_1]
+            # Adicionar variante com acentos se o original nao tem
+            accent_map = {"Credito": "Crédito", "credito": "crédito"}
+            for sem, com in accent_map.items():
+                if sem in nivel_1 and com not in nivel_1:
+                    nivel_1_variants.append(nivel_1.replace(sem, com))
+            # Adicionar variante sem acentos se o original tem
+            import unicodedata
+            nivel_1_norm = unicodedata.normalize('NFD', nivel_1)
+            nivel_1_no_accent = ''.join(c for c in nivel_1_norm if unicodedata.category(c) != 'Mn')
+            if nivel_1_no_accent != nivel_1:
+                nivel_1_variants.append(nivel_1_no_accent)
+            
+            logger.info(f"  Variantes de busca: {nivel_1_variants}")
+            
             balde_clicked = False
             
-            # Tentar seletores variados
-            balde_selectors = [
-                f"td:has-text('{nivel_1}')",
-                f"span:has-text('{nivel_1}')",
-                f"a:has-text('{nivel_1}')",
-                f"div:has-text('{nivel_1}')",
-                f"text='{nivel_1}'",
-            ]
+            # ESTRATEGIA 1: JS com normalizacao de acentos (mais robusto)
+            balde_clicked = await self._click_element_by_text_js(nivel_1)
             
-            for sel in balde_selectors:
-                try:
-                    element = await self.page.wait_for_selector(sel, timeout=3000)
-                    if element:
-                        is_vis = await element.is_visible()
-                        if not is_vis:
-                            continue
-                        logger.info(f"  Encontrou balde via: {sel}")
-                        
-                        # Tentar achar "+" ou icone de expandir proximo
+            # ESTRATEGIA 2: Seletores Playwright com variantes
+            if not balde_clicked:
+                for variant in nivel_1_variants:
+                    for sel_template in [
+                        "td:has-text('{}')",
+                        "span:has-text('{}')",
+                        "a:has-text('{}')",
+                    ]:
+                        sel = sel_template.format(variant)
                         try:
-                            parent = await element.evaluate_handle(
-                                "el => el.closest('tr') || el.parentElement"
-                            )
-                            plus_btn = await parent.query_selector(
-                                ".expand, .toggle, button, [class*='expand'], [class*='plus']"
-                            )
-                            if plus_btn and await plus_btn.is_visible():
-                                await plus_btn.click()
-                                logger.info("  Clicou no botao expandir (+)")
-                            else:
+                            element = await self.page.query_selector(sel)
+                            if element and await element.is_visible():
+                                logger.info(f"  Encontrou balde via: {sel}")
                                 if self.anti:
                                     await self.anti.human_click_element(self.page, sel)
                                 else:
                                     await element.click()
-                                logger.info("  Clicou direto no balde")
+                                balde_clicked = True
+                                break
                         except Exception:
-                            if self.anti:
-                                await self.anti.human_click_element(self.page, sel)
-                            else:
-                                await element.click()
-                        
-                        balde_clicked = True
+                            continue
+                    if balde_clicked:
                         break
-                except Exception:
-                    continue
 
-            # Fallback: JS search + click
+            # ESTRATEGIA 3: Vision API especializada para baldes
             if not balde_clicked:
-                logger.info(f"  Seletores falharam - buscando '{nivel_1}' via JS...")
-                try:
-                    js_result = await self.page.evaluate(f"""
-                        () => {{
-                            const target = '{nivel_1}'.toLowerCase();
-                            // Buscar em TDs, SPANs, As, DIVs
-                            const elements = document.querySelectorAll('td, span, a, div, tr');
-                            for (const el of elements) {{
-                                const text = (el.textContent || '').trim().toLowerCase();
-                                if (text.includes(target) && el.offsetWidth > 0 && el.offsetHeight > 0) {{
-                                    const rect = el.getBoundingClientRect();
-                                    if (rect.width > 10 && rect.height > 5 && rect.width < 500) {{
-                                        return {{
-                                            found: true,
-                                            x: Math.round(rect.x + rect.width / 2),
-                                            y: Math.round(rect.y + rect.height / 2),
-                                            tag: el.tagName.toLowerCase(),
-                                            text: el.textContent.trim().substring(0, 50)
-                                        }};
-                                    }}
-                                }}
-                            }}
-                            return {{ found: false }};
-                        }}
-                    """)
-                    
-                    if js_result and js_result.get("found"):
-                        x, y = js_result["x"], js_result["y"]
-                        logger.info(
-                            f"  JS encontrou balde: tag={js_result['tag']} "
-                            f"text='{js_result['text']}' em ({x},{y})"
-                        )
-                        if self.anti:
-                            await self.anti.human_click(self.page, x, y)
-                        else:
-                            await self.page.mouse.click(x, y)
-                        balde_clicked = True
-                except Exception as e:
-                    logger.warning(f"  JS busca balde falhou: {e}")
-
-            # Fallback final: Vision API
-            if not balde_clicked:
-                logger.warning(f"Nao encontrou balde '{nivel_1}' - tentando Vision")
-                balde_clicked = await self._vision_find_and_click(nivel_1)
+                logger.warning(f"  Seletores e JS falharam - tentando Vision para '{nivel_1}'")
+                balde_clicked = await self._vision_find_and_click_balde(nivel_1)
 
             if not balde_clicked:
                 logger.error(f"Falha ao selecionar balde nivel 1: '{nivel_1}'")
                 await self._take_screenshot("balde_nivel1_failed")
                 return False
             
-            logger.info(f"  Balde nivel 1 '{nivel_1}' clicado!")
+            logger.info(f"  >>> Balde nivel 1 '{nivel_1}' clicado!")
+            await self._take_screenshot("balde_nivel1_clicked")
 
-            # 3.2 Esperar sub-menu
+            # 3.2 Esperar sub-menu expandir
             logger.info("Esperando sub-menu abrir...")
-            await asyncio.sleep(2)
+            await asyncio.sleep(3)
+            
+            # Diagnostico apos expandir
+            await self._diagnose_page_elements()
 
             # 3.3 Clicar no sub-balde
             logger.info(f"Clicando no sub-balde: '{nivel_2}'")
             await self._human_delay(300, 600)
             
-            sub_clicked = await self._safe_click_text(nivel_2)
+            sub_clicked = False
             
-            # Fallback: JS search para sub-balde
+            # ESTRATEGIA 1: JS com normalizacao de acentos
+            sub_clicked = await self._click_element_by_text_js(nivel_2)
+            
+            # ESTRATEGIA 2: Seletores Playwright
             if not sub_clicked:
-                logger.info(f"  Buscando '{nivel_2}' via JS...")
-                try:
-                    js_sub = await self.page.evaluate(f"""
-                        () => {{
-                            const target = '{nivel_2}'.toLowerCase();
-                            const elements = document.querySelectorAll('td, span, a, div, li');
-                            for (const el of elements) {{
-                                const text = (el.textContent || '').trim().toLowerCase();
-                                if (text.includes(target) && el.offsetWidth > 0) {{
-                                    const rect = el.getBoundingClientRect();
-                                    if (rect.width > 5 && rect.height > 5 && rect.width < 400) {{
-                                        return {{
-                                            found: true,
-                                            x: Math.round(rect.x + rect.width / 2),
-                                            y: Math.round(rect.y + rect.height / 2)
-                                        }};
-                                    }}
-                                }}
-                            }}
-                            return {{ found: false }};
-                        }}
-                    """)
-                    
-                    if js_sub and js_sub.get("found"):
-                        x, y = js_sub["x"], js_sub["y"]
-                        logger.info(f"  JS encontrou sub-balde em ({x},{y})")
-                        if self.anti:
-                            await self.anti.human_click(self.page, x, y)
-                        else:
-                            await self.page.mouse.click(x, y)
-                        sub_clicked = True
-                except Exception as e:
-                    logger.warning(f"  JS busca sub-balde falhou: {e}")
+                sub_clicked = await self._safe_click_text(nivel_2)
+            
+            # ESTRATEGIA 3: Scroll e tentar novamente
+            if not sub_clicked:
+                logger.info("  Tentando scroll na pagina...")
+                await self.page.evaluate("window.scrollBy(0, 200)")
+                await asyncio.sleep(1)
+                sub_clicked = await self._click_element_by_text_js(nivel_2)
 
+            # ESTRATEGIA 4: Vision API
             if not sub_clicked:
-                # Scroll no sub-menu
-                logger.info("Tentando scroll no sub-menu...")
-                sub_menu = await self.page.query_selector(
-                    "[class*='submenu'], [class*='dropdown'], .popover, [class*='tree']"
-                )
-                if sub_menu:
-                    await sub_menu.evaluate("el => el.scrollTop += 200")
-                    await asyncio.sleep(0.5)
-                    sub_clicked = await self._safe_click_text(nivel_2)
-
-            if not sub_clicked:
-                # Vision como ultimo recurso
                 logger.info(f"  Usando Vision para encontrar '{nivel_2}'...")
-                sub_clicked = await self._vision_find_and_click(nivel_2)
+                sub_clicked = await self._vision_find_and_click_balde(nivel_2)
 
             if not sub_clicked:
                 logger.error(f"Falha ao selecionar sub-balde: '{nivel_2}'")
@@ -896,7 +985,7 @@ class BMGFlowExecutor:
                 return False
 
             # 3.4 Esperar cliente carregar
-            logger.info(f"Sub-balde '{nivel_2}' clicado! Esperando cliente carregar...")
+            logger.info(f"  >>> Sub-balde '{nivel_2}' clicado! Esperando cliente carregar...")
             await asyncio.sleep(3)
             await self._take_screenshot("balde_selected")
             
