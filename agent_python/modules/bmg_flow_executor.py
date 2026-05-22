@@ -111,6 +111,220 @@ class BMGFlowExecutor:
         os.makedirs(self.screenshot_dir, exist_ok=True)
 
     # =========================================================================
+    # INTELIGENCIA: Vision AI para tomada de decisao
+    # =========================================================================
+
+    async def _vision_analyze_and_act(self, context: str = "") -> Dict[str, Any]:
+        """USA GPT-4o Vision para ANALISAR a tela e DECIDIR a proxima acao.
+        
+        Este eh o CEREBRO do agente. Em vez de tentar seletores cegamente,
+        captura screenshot, envia para GPT-4o com contexto BMG, e recebe
+        instrucoes precisas do que fazer.
+        
+        Returns:
+            Dict com: action, target, coordinates, description, confidence
+        """
+        try:
+            screenshot_bytes = await self.page.screenshot()
+            self.vision_calls += 1
+            
+            prompt = f"""Voce eh um assistente de automacao do portal bancario BMG (dnabmg.help.com.br).
+
+CONTEXTO ATUAL: {context}
+
+Analise esta tela e me diga EXATAMENTE o que fazer. Responda em JSON:
+
+{{
+    "screen_type": "login|biometria|prospeccao|simulacao_resultado|popup|erro|desconhecida",
+    "description": "descricao breve do que voce ve na tela",
+    "has_popup": true/false,
+    "popup_text": "texto do popup se houver",
+    "popup_action": "texto do botao para fechar popup (OK, Fechar, Confirmar)",
+    "client_info": {{
+        "cpf": "CPF visivel ou vazio",
+        "nome": "Nome visivel ou vazio"
+    }},
+    "buttons_visible": [
+        {{"text": "Simular", "x": 1186, "y": 448, "enabled": true, "color": "orange"}},
+        {{"text": "Desistir", "x": 1109, "y": 448, "enabled": true, "color": "gray"}}
+    ],
+    "recommended_action": "click_simular|click_desistir|close_popup|scroll_down|wait|extract_products",
+    "recommended_target": {{"x": 1186, "y": 448, "text": "Simular"}},
+    "needs_scroll": true/false,
+    "products_visible": [
+        {{"nome": "...", "valor": "...", "parcelas": "..."}}
+    ]
+}}
+
+IMPORTANTE:
+- Coordenadas (x,y) devem ser em PIXELS do centro do elemento
+- Se o botao nao esta visivel, diga needs_scroll=true
+- Se ha popup, SEMPRE priorize fechar o popup primeiro
+- NAO invente coordenadas se nao conseguir identificar
+- Retorne APENAS o JSON, sem texto extra"""
+
+            result = await self.vision.interpret_screenshot(
+                screenshot_bytes, custom_prompt=prompt
+            )
+            
+            if result and result.raw_response:
+                # Limpar resposta (remover markdown code blocks se houver)
+                raw = result.raw_response.strip()
+                if raw.startswith("```"):
+                    raw = raw.split("\n", 1)[1] if "\n" in raw else raw[3:]
+                if raw.endswith("```"):
+                    raw = raw[:-3]
+                raw = raw.strip()
+                if raw.startswith("json"):
+                    raw = raw[4:].strip()
+                
+                try:
+                    analysis = json.loads(raw)
+                    logger.info(
+                        f"  [VISION AI] Tela: {analysis.get('screen_type', '?')} | "
+                        f"Acao: {analysis.get('recommended_action', '?')} | "
+                        f"Popup: {analysis.get('has_popup', False)} | "
+                        f"Scroll: {analysis.get('needs_scroll', False)}"
+                    )
+                    return analysis
+                except json.JSONDecodeError:
+                    logger.warning(f"  [VISION AI] JSON invalido: {raw[:200]}")
+            
+        except Exception as e:
+            logger.warning(f"  [VISION AI] Falhou: {e}")
+        
+        return {}
+
+    async def _scroll_and_find_button(self, button_text: str, max_scrolls: int = 5) -> bool:
+        """Rola a pagina ate encontrar e clicar no botao desejado.
+        
+        O portal BMG tem formularios longos onde os botoes (Simular, Desistir)
+        podem estar fora da viewport. Este metodo:
+        1. Tenta encontrar o botao na posicao atual
+        2. Se nao encontra, rola para baixo
+        3. Repete ate encontrar ou esgotar tentativas
+        4. Se JS falha, usa Vision AI como fallback
+        """
+        logger.info(f"  Procurando botao '{button_text}' (com scroll se necessario)...")
+        
+        for scroll_attempt in range(max_scrolls + 1):
+            # Tentar encontrar via JS
+            found = await self.page.evaluate("""
+                (btnText) => {
+                    const normalize = (s) => s.normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '').toLowerCase().trim();
+                    const target = normalize(btnText);
+                    
+                    // Buscar em buttons e inputs
+                    const elements = document.querySelectorAll('button, input[type="button"], input[type="submit"], a.btn, .btn');
+                    for (const el of elements) {
+                        const text = normalize(el.textContent || el.value || '');
+                        if (text === target || text.includes(target)) {
+                            const rect = el.getBoundingClientRect();
+                            // Verificar se esta na viewport
+                            if (rect.width > 0 && rect.height > 0 
+                                && rect.top >= 0 && rect.bottom <= window.innerHeight) {
+                                // Verificar se nao esta desabilitado
+                                const disabled = el.disabled || el.getAttribute('disabled') !== null;
+                                return {
+                                    found: true,
+                                    x: Math.round(rect.x + rect.width / 2),
+                                    y: Math.round(rect.y + rect.height / 2),
+                                    text: (el.textContent || el.value || '').trim().substring(0, 30),
+                                    tag: el.tagName.toLowerCase(),
+                                    disabled: disabled,
+                                    visible: true
+                                };
+                            }
+                            // Elemento existe mas fora da viewport
+                            if (rect.width > 0 && rect.height > 0) {
+                                // Scroll ate o elemento
+                                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                return {
+                                    found: true,
+                                    scrolled: true,
+                                    x: 0, y: 0,
+                                    text: (el.textContent || el.value || '').trim().substring(0, 30),
+                                    tag: el.tagName.toLowerCase(),
+                                    disabled: el.disabled,
+                                    visible: false
+                                };
+                            }
+                        }
+                    }
+                    return { found: false };
+                }
+            """, button_text)
+            
+            if found and found.get("found"):
+                if found.get("scrolled"):
+                    # Elemento existe mas foi scrollado — esperar e tentar de novo
+                    logger.info(f"    Botao '{button_text}' encontrado fora da viewport — scrolling...")
+                    await asyncio.sleep(1)
+                    continue  # Proxima iteracao vai encontrar na viewport
+                
+                if found.get("disabled"):
+                    logger.info(f"    Botao '{button_text}' encontrado mas DESABILITADO")
+                    return False
+                
+                x, y = found["x"], found["y"]
+                logger.info(
+                    f"    Botao '{button_text}' encontrado: "
+                    f"tag={found['tag']} em ({x},{y})"
+                )
+                
+                # Clicar com anti-deteccao
+                if self.anti:
+                    await self.anti.human_click(self.page, x, y)
+                else:
+                    await self.page.mouse.click(x, y)
+                
+                logger.info(f"    >>> '{button_text}' CLICADO!")
+                return True
+            
+            # Nao encontrou — scroll para baixo
+            if scroll_attempt < max_scrolls:
+                logger.info(f"    Botao nao visivel — scroll down (tentativa {scroll_attempt + 1}/{max_scrolls})")
+                await self.page.evaluate("window.scrollBy(0, 300)")
+                await asyncio.sleep(0.5)
+        
+        # Fallback final: Vision AI
+        logger.info(f"    JS nao encontrou '{button_text}' — usando Vision AI...")
+        vision_result = await self._vision_analyze_and_act(
+            f"Preciso clicar no botao '{button_text}'. Onde esta?"
+        )
+        
+        if vision_result:
+            # Procurar o botao nos buttons_visible da analise
+            for btn in vision_result.get("buttons_visible", []):
+                btn_text = (btn.get("text") or "").lower()
+                if button_text.lower() in btn_text:
+                    x, y = btn.get("x", 0), btn.get("y", 0)
+                    if x > 0 and y > 0:
+                        logger.info(f"    Vision encontrou '{button_text}' em ({x},{y})")
+                        if self.anti:
+                            await self.anti.human_click(self.page, x, y)
+                        else:
+                            await self.page.mouse.click(x, y)
+                        logger.info(f"    >>> '{button_text}' CLICADO VIA VISION!")
+                        return True
+            
+            # Tentar recommended_target
+            target = vision_result.get("recommended_target", {})
+            if target.get("x", 0) > 0 and target.get("y", 0) > 0:
+                tx, ty = target["x"], target["y"]
+                logger.info(f"    Vision recommended target em ({tx},{ty})")
+                if self.anti:
+                    await self.anti.human_click(self.page, tx, ty)
+                else:
+                    await self.page.mouse.click(tx, ty)
+                return True
+        
+        logger.error(f"    FALHA: Nao encontrou botao '{button_text}' apos {max_scrolls} scrolls + Vision")
+        await self._take_screenshot(f"btn_not_found_{button_text.lower()}")
+        return False
+
+    # =========================================================================
     # METODOS AUXILIARES
     # =========================================================================
 
@@ -1093,10 +1307,21 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
     # =========================================================================
 
     async def process_current_client(self) -> ClientResult:
-        """Processa o cliente atual na tela"""
+        """Processa o cliente atual na tela com INTELIGENCIA ARTIFICIAL.
+        
+        FLUXO INTELIGENTE:
+        1. Vision AI analisa a tela inteira
+        2. Se tem popup → fecha popup
+        3. Extrai CPF/Nome da analise Vision (ou DOM)
+        4. Scroll ate botao Simular + click
+        5. Espera resultado com timeout inteligente
+        6. Vision AI extrai produtos do resultado
+        7. Scroll ate Desistir + click + confirma
+        8. Verifica se proximo cliente carregou (CPF diferente)
+        """
         start_time = datetime.now()
         logger.info("-" * 60)
-        logger.info("FASE 4: PROCESSAR CLIENTE")
+        logger.info("FASE 4: PROCESSAR CLIENTE (com Vision AI)")
         logger.info("-" * 60)
 
         result = ClientResult(success=False)
@@ -1108,96 +1333,118 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 result.error_message = "Browser fechado"
                 return result
 
-            # 4.1 FECHAR POPUPS
-            logger.info("4.1 Verificando popups...")
-            popups_closed = await self._close_all_popups()
-            logger.info(f"  Popups fechados: {popups_closed}")
+            # ============================================
+            # 4.1 VISION AI: Analisar tela atual
+            # ============================================
+            logger.info("4.1 [VISION AI] Analisando tela do cliente...")
+            analysis = await self._vision_analyze_and_act(
+                "Estou na tela de prospeccao de um cliente. "
+                "Preciso: 1) Fechar popups se houver, 2) Identificar CPF e nome do cliente, "
+                "3) Verificar se botao Simular esta visivel e habilitado."
+            )
+            
+            # 4.1.1 Se Vision detectou popup, fechar
+            if analysis.get("has_popup"):
+                popup_btn = analysis.get("popup_action", "OK")
+                logger.info(f"  [VISION AI] Popup detectado: '{analysis.get('popup_text', '?')}' → clicar '{popup_btn}'")
+                await self._close_all_popups()
+                await asyncio.sleep(1)
+                # Re-analisar apos fechar popup
+                analysis = await self._vision_analyze_and_act("Popup fechado. Analisar tela novamente.")
 
-            # 4.2 EXTRAIR NOME E CPF
+            # ============================================
+            # 4.2 EXTRAIR NOME E CPF (DOM + Vision)
+            # ============================================
             logger.info("4.2 Extraindo nome e CPF...")
-            client_info = await self._extract_client_info()
+            # Primeiro tentar DOM (rapido e preciso)
+            client_info = await self._extract_client_info_dom()
+            
+            # Se DOM nao encontrou, usar dados da Vision
+            if not client_info.get("cpf") and analysis.get("client_info"):
+                vi = analysis["client_info"]
+                client_info["cpf"] = vi.get("cpf", "")
+                client_info["nome"] = vi.get("nome", "")
+                logger.info("  Dados extraidos via Vision AI")
+            
             result.cpf = client_info.get("cpf", "")
             result.nome = client_info.get("nome", "")
             logger.info(f"  Cliente: {result.nome} | CPF: {result.cpf}")
 
-            # 4.3 VERIFICAR SIMULAR
-            logger.info("4.3 Verificando botao SIMULAR...")
-            simular_enabled = await self._check_simular_enabled()
+            # ============================================
+            # 4.3 FECHAR POPUPS (seletores)
+            # ============================================
+            logger.info("4.3 Verificando popups...")
+            popups_closed = await self._close_all_popups()
+            if popups_closed > 0:
+                logger.info(f"  {popups_closed} popup(s) fechado(s)")
+                await asyncio.sleep(1)
 
-            if not simular_enabled:
-                logger.info("  SIMULAR DESABILITADO - cliente incompleto, pulando")
-                result.status = "incomplete"
-                result.error_message = "Dados incompletos (SIMULAR desabilitado)"
-                await self._click_desistir()
-                self.clients_skipped += 1
-                result.duration_seconds = (datetime.now() - start_time).total_seconds()
-                return result
-
-            # 4.4 SIMULAR
+            # ============================================
+            # 4.4 CLICAR SIMULAR (scroll inteligente)
+            # ============================================
             logger.info("4.4 Clicando SIMULAR...")
             await self._human_delay(300, 600)
             
-            # DIAGNOSTICO: O botao Simular no portal BMG eh <button>, nao <input>
-            # Logs v5.4 mostraram: [button] (1186, 448) 66x31 | Simular
-            simular_clicked = False
-            
-            # Prioridade 1: <button> (confirmado pelo diagnostico)
-            for sel in [
-                "button:has-text('Simular')",
-                "button.btn:has-text('Simular')",
-                ".btn-warning:has-text('Simular')",  # Botao laranja do BMG
-                "input[value='Simular']",
-            ]:
-                if await self._safe_click(sel, timeout=3000):
-                    simular_clicked = True
-                    logger.info(f"  Simular clicado via: {sel}")
-                    break
-            
-            # Prioridade 2: JS com busca por texto
-            if not simular_clicked:
-                logger.info("  Tentando JS para clicar Simular...")
-                simular_clicked = await self._click_element_by_text_js(
-                    "Simular", area="below_nav", prefer_tag="button"
-                )
-            
-            # Prioridade 3: safe_click_text generico
-            if not simular_clicked:
-                simular_clicked = await self._safe_click_text("Simular")
+            simular_clicked = await self._scroll_and_find_button("Simular")
 
             if not simular_clicked:
-                logger.error("  Falha ao clicar SIMULAR")
+                logger.error("  FALHA ao clicar SIMULAR")
                 result.status = "error"
                 result.error_message = "Nao conseguiu clicar SIMULAR"
                 await self._take_screenshot("simular_failed")
-                await self._click_desistir()
+                # Tentar desistir e passar para proximo
+                await self._smart_desistir()
+                self.clients_error += 1
+                self.consecutive_errors += 1
+                result.duration_seconds = (datetime.now() - start_time).total_seconds()
                 return result
             
             logger.info("  >>> SIMULAR CLICADO!")
 
-            # 4.5 ESPERAR RESULTADO
+            # ============================================
+            # 4.5 ESPERAR RESULTADO DA SIMULACAO
+            # ============================================
             logger.info("4.5 Aguardando resultado da simulacao...")
             await asyncio.sleep(5)
+            
+            # Fechar popups que podem aparecer apos simular
+            # (ex: "Atencao: prova de vida", "Cliente vulneravel")
+            post_sim_popups = await self._close_all_popups()
+            if post_sim_popups > 0:
+                logger.info(f"  {post_sim_popups} popup(s) fechado(s) pos-simulacao")
+                await asyncio.sleep(2)
 
-            # Verificar se precisa esperar mais
-            for _ in range(3):
+            # Verificar se simulacao completou (com timeout)
+            sim_complete = False
+            for wait in range(6):  # 6 x 3s = 18s max
                 page_text = await self._get_page_text()
                 if any(t in page_text for t in [
                     "Simulação completa", "Simulacao completa",
                     "Produtos Disponíveis", "Produtos Disponiveis",
+                    "Produtos Indisponíveis", "Produtos Indisponiveis",
+                    "Nenhum produto", "Simulação realizada",
                 ]):
-                    logger.info("  Simulacao completa!")
+                    sim_complete = True
+                    logger.info(f"  Simulacao completa! (apos {(wait+1)*3}s)")
                     break
+                # Fechar popups que aparecem durante simulacao
+                await self._close_all_popups()
                 await asyncio.sleep(3)
+            
+            if not sim_complete:
+                logger.warning("  Simulacao nao completou em 18s - tentando extrair mesmo assim")
 
-            # 4.6 EXTRAIR PRODUTOS
-            logger.info("4.6 Extraindo produtos da simulacao...")
+            # ============================================
+            # 4.6 EXTRAIR PRODUTOS (Vision AI)
+            # ============================================
+            logger.info("4.6 [VISION AI] Extraindo produtos da simulacao...")
             produtos = await self._extract_products()
             result.produtos = produtos
             
             if produtos:
-                logger.info(f"  {len(produtos)} produto(s) encontrado(s)")
+                logger.info(f"  {len(produtos)} produto(s) encontrado(s):")
                 for p in produtos:
-                    logger.info(f"    - {p.full_name}: {p.valor_formatado}")
+                    logger.info(f"    ✓ {p.full_name}: {p.valor_formatado}")
                 
                 result.success = True
                 result.status = "simulated"
@@ -1207,13 +1454,23 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 result.status = "no_products"
                 result.error_message = "Simulacao sem produtos disponiveis"
 
-            # 4.7 DESISTIR
+            # ============================================
+            # 4.7 DESISTIR (scroll inteligente + confirmar)
+            # ============================================
             logger.info("4.7 Clicando DESISTIR...")
-            await self._click_desistir()
+            desistiu = await self._smart_desistir()
+            if not desistiu:
+                logger.warning("  Desistir falhou — tentando recovery")
+                await self._take_screenshot("desistir_failed")
 
             self.clients_processed += 1
             self.consecutive_errors = 0
             result.duration_seconds = (datetime.now() - start_time).total_seconds()
+            
+            logger.info(
+                f"  Cliente processado em {result.duration_seconds:.1f}s | "
+                f"Status: {result.status} | Produtos: {len(result.produtos)}"
+            )
             return result
 
         except Exception as e:
@@ -1230,12 +1487,99 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 raise
             
             try:
-                await self._click_desistir()
+                await self._smart_desistir()
             except Exception:
                 await self._recovery_reload()
             
             result.duration_seconds = (datetime.now() - start_time).total_seconds()
             return result
+
+    async def _extract_client_info_dom(self) -> Dict[str, str]:
+        """Extrai nome e CPF do cliente via DOM (rapido, sem API call)."""
+        info = {"nome": "", "cpf": ""}
+        try:
+            # Buscar campos de CPF
+            for sel in ["input[id*='cpf']", "input[name*='cpf']"]:
+                try:
+                    element = await self.page.query_selector(sel)
+                    if element:
+                        val = await element.input_value()
+                        if val and len(val) >= 11:
+                            info["cpf"] = val.strip()
+                            break
+                except Exception:
+                    continue
+            # Buscar campos de nome
+            for sel in ["input[id*='nome']", "input[name*='nome']"]:
+                try:
+                    element = await self.page.query_selector(sel)
+                    if element:
+                        val = await element.input_value()
+                        if val and len(val) > 2:
+                            info["nome"] = val.strip()
+                            break
+                except Exception:
+                    continue
+        except Exception as e:
+            logger.warning(f"  DOM extract falhou: {e}")
+        return info
+
+    async def _smart_desistir(self) -> bool:
+        """Desiste do cliente atual com inteligencia.
+        
+        1. Scroll ate botao Desistir + click
+        2. Detecta dialog de confirmacao
+        3. Clica Confirmar
+        4. Espera proximo cliente carregar
+        """
+        try:
+            if not await self._is_browser_alive():
+                return False
+            
+            await self._human_delay(300, 600)
+            
+            # Scroll ate encontrar Desistir
+            clicked = await self._scroll_and_find_button("Desistir")
+            
+            if not clicked:
+                logger.error("  Nao encontrou botao DESISTIR")
+                return False
+
+            logger.info("  >>> DESISTIR CLICADO!")
+
+            # Esperar dialog de confirmacao
+            await asyncio.sleep(2)
+            
+            # Fechar dialog "Finalizar Atendimento"
+            page_text = await self._get_page_text()
+            if any(t in page_text for t in [
+                "Finalizar Atendimento", "deseja desistir", "Confirmar",
+                "finalizar", "encerrar",
+            ]):
+                logger.info("  Dialog de confirmacao detectado")
+                await self._human_delay(300, 500)
+                
+                # Clicar Confirmar
+                confirmed = await self._scroll_and_find_button("Confirmar")
+                if confirmed:
+                    logger.info("  >>> DESISTENCIA CONFIRMADA!")
+                    await asyncio.sleep(2)
+                    # Fechar popups pos-desistencia
+                    await self._close_all_popups()
+                    return True
+                else:
+                    logger.warning("  Confirmar nao encontrado — tentando Fechar")
+                    await self._scroll_and_find_button("Fechar")
+                    return False
+            
+            await asyncio.sleep(1)
+            return True
+
+        except Exception as e:
+            if "closed" in str(e).lower():
+                self.browser_alive = False
+            logger.error(f"  Erro ao desistir: {e}")
+            return False
 
     # =========================================================================
     # POPUPS - Deteccao e fechamento inteligente
