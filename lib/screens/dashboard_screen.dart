@@ -20,22 +20,30 @@ class DashboardScreen extends StatelessWidget {
             children: [
               // Header com controles
               _buildHeader(context, agent),
-              const SizedBox(height: 20),
+              const SizedBox(height: 16),
 
               // Alerta de aprovacao
               if (agent.awaitingApproval) _buildApprovalBanner(context, agent),
 
               // Estado atual do agente
               StateFlowWidget(currentState: agent.currentState),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
 
               // Lead atual
               if (agent.currentLead != null) _buildCurrentLead(agent),
-              if (agent.currentLead != null) const SizedBox(height: 16),
+              if (agent.currentLead != null) const SizedBox(height: 12),
 
               // Estatisticas
               _buildStatsGrid(agent),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+
+              // AI Vision Stats
+              _buildVisionPanel(agent),
+              const SizedBox(height: 12),
+
+              // Modulos do agente
+              _buildModulesPanel(agent),
+              const SizedBox(height: 12),
 
               // Logs recentes
               _buildLogsSection(agent),
@@ -86,7 +94,7 @@ class DashboardScreen extends StatelessWidget {
               ),
             ),
             Text(
-              'Fila: ${agent.queueLength} leads',
+              'Fila: ${agent.queueLength} leads | ${agent.activeRulesCount} regras ativas',
               style: TextStyle(
                 color: AppTheme.textMuted,
                 fontSize: 11,
@@ -139,7 +147,7 @@ class DashboardScreen extends StatelessWidget {
 
   Widget _buildApprovalBanner(BuildContext context, AgentProvider agent) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 16),
+      margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: AppTheme.accentYellow.withValues(alpha: 0.1),
@@ -275,9 +283,9 @@ class DashboardScreen extends StatelessWidget {
       crossAxisCount: 2,
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
-      mainAxisSpacing: 12,
-      crossAxisSpacing: 12,
-      childAspectRatio: 1.5,
+      mainAxisSpacing: 10,
+      crossAxisSpacing: 10,
+      childAspectRatio: 1.55,
       children: [
         StatCard(
           title: 'Processados',
@@ -301,13 +309,128 @@ class DashboardScreen extends StatelessWidget {
           subtitle: '${agent.stats.errorCount} erros',
         ),
         StatCard(
-          title: 'Valor Total',
+          title: 'Valor Total CNC',
           value: 'R\$${_formatValue(agent.stats.totalValueFound)}',
           icon: Icons.attach_money_rounded,
           color: AppTheme.accentGreen,
-          subtitle: 'encontrado',
+          subtitle: 'BALDES.xlsx',
         ),
       ],
+    );
+  }
+
+  Widget _buildVisionPanel(AgentProvider agent) {
+    final vs = agent.visionStats;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppTheme.bgCard,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: AppTheme.accentPurple.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Icon(Icons.visibility_rounded,
+                    color: AppTheme.accentPurple, size: 16),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'IA Vision (GPT-4o)',
+                style: TextStyle(
+                  color: AppTheme.textPrimary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: AppTheme.accentGreen.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  'ATIVO',
+                  style: TextStyle(
+                    color: AppTheme.accentGreen,
+                    fontSize: 9,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              _VisionStat(
+                  label: 'API Calls', value: '${vs.apiCalls}', color: AppTheme.accentBlue),
+              _VisionStat(
+                  label: 'Tokens', value: '${vs.totalTokens}', color: AppTheme.accentCyan),
+              _VisionStat(
+                  label: 'Custo', value: '\$${vs.estimatedCost.toStringAsFixed(4)}', color: AppTheme.accentYellow),
+              _VisionStat(
+                  label: 'Popups', value: '${vs.popupsDetected}', color: AppTheme.accentRed),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildModulesPanel(AgentProvider agent) {
+    final modules = agent.moduleStatuses;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppTheme.bgCard,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.extension_rounded,
+                  color: AppTheme.accentCyan, size: 18),
+              const SizedBox(width: 8),
+              Text(
+                'Modulos Python',
+                style: TextStyle(
+                  color: AppTheme.textPrimary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '${modules.where((m) => m.isReady).length}/${modules.length} prontos',
+                style: TextStyle(
+                  color: AppTheme.accentGreen,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: modules.map((m) => _ModuleChip(module: m)).toList(),
+          ),
+        ],
+      ),
     );
   }
 
@@ -321,7 +444,7 @@ class DashboardScreen extends StatelessWidget {
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(14),
             child: Row(
               children: [
                 Icon(Icons.terminal_rounded,
@@ -331,7 +454,7 @@ class DashboardScreen extends StatelessWidget {
                   'Logs em Tempo Real',
                   style: TextStyle(
                     color: AppTheme.textPrimary,
-                    fontSize: 14,
+                    fontSize: 13,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -346,7 +469,7 @@ class DashboardScreen extends StatelessWidget {
               ],
             ),
           ),
-          LogListWidget(logs: agent.globalLogs, maxItems: 20),
+          LogListWidget(logs: agent.globalLogs, maxItems: 15),
         ],
       ),
     );
@@ -357,6 +480,97 @@ class DashboardScreen extends StatelessWidget {
       return '${(value / 1000).toStringAsFixed(1)}k';
     }
     return value.toStringAsFixed(0);
+  }
+}
+
+class _VisionStat extends StatelessWidget {
+  final String label;
+  final String value;
+  final Color color;
+
+  const _VisionStat({
+    required this.label,
+    required this.value,
+    required this.color,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: Column(
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              color: color,
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            label,
+            style: TextStyle(
+              color: AppTheme.textMuted,
+              fontSize: 9,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModuleChip extends StatelessWidget {
+  final ModuleStatus module;
+
+  const _ModuleChip({required this.module});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: module.isReady
+            ? AppTheme.accentGreen.withValues(alpha: 0.08)
+            : AppTheme.accentRed.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: module.isReady
+              ? AppTheme.accentGreen.withValues(alpha: 0.3)
+              : AppTheme.accentRed.withValues(alpha: 0.3),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            module.isReady ? Icons.check_circle_rounded : Icons.error_rounded,
+            color: module.isReady ? AppTheme.accentGreen : AppTheme.accentRed,
+            size: 12,
+          ),
+          const SizedBox(width: 4),
+          Text(
+            module.name,
+            style: TextStyle(
+              color: AppTheme.textPrimary,
+              fontSize: 10,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          if (module.itemCount > 0) ...[
+            const SizedBox(width: 4),
+            Text(
+              '(${module.itemCount})',
+              style: TextStyle(
+                color: AppTheme.textMuted,
+                fontSize: 9,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }
 

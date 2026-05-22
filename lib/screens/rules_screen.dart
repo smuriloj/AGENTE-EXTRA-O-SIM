@@ -49,7 +49,7 @@ class RulesScreen extends StatelessWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '${agent.rules.where((r) => r.isActive).length} regras ativas de ${agent.rules.length}',
+                          '${agent.rules.where((r) => r.isActive).length} regras ativas de ${agent.rules.length} (${agent.rules.where((r) => r.isBmgRule).length} BMG)',
                           style: TextStyle(
                             color: AppTheme.textMuted,
                             fontSize: 12,
@@ -229,6 +229,11 @@ class _RuleCard extends StatelessWidget {
     RuleAction.stopAndLog => AppTheme.accentRed,
     RuleAction.takeScreenshot => AppTheme.accentYellow,
     RuleAction.skipStep => AppTheme.textSecondary,
+    RuleAction.clickFechar => AppTheme.accentCyan,
+    RuleAction.clickConfirmar => AppTheme.accentGreen,
+    RuleAction.clickPular => AppTheme.accentBlue,
+    RuleAction.clickDesistir => AppTheme.accentRed,
+    RuleAction.clickOutside => AppTheme.textSecondary,
   };
 
   IconData _actionIcon(RuleAction action) => switch (action) {
@@ -241,5 +246,10 @@ class _RuleCard extends StatelessWidget {
     RuleAction.stopAndLog => Icons.stop_circle_rounded,
     RuleAction.takeScreenshot => Icons.screenshot_monitor_rounded,
     RuleAction.skipStep => Icons.skip_next_rounded,
+    RuleAction.clickFechar => Icons.cancel_outlined,
+    RuleAction.clickConfirmar => Icons.check_circle_outline,
+    RuleAction.clickPular => Icons.fast_forward_rounded,
+    RuleAction.clickDesistir => Icons.exit_to_app_rounded,
+    RuleAction.clickOutside => Icons.touch_app_rounded,
   };
 }

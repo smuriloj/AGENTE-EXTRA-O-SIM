@@ -52,8 +52,8 @@ class _MainShellState extends State<MainShell> {
     'Dashboard',
     'Fila de Leads',
     'Logs',
-    'Regras',
-    'Arquitetura',
+    'Regras (20)',
+    'Sistema v2.0',
   ];
 
   @override
@@ -79,7 +79,7 @@ class _MainShellState extends State<MainShell> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Lead Activator',
+                  'Extrator CNC',
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w700,

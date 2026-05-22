@@ -1,7 +1,7 @@
 name: lead_activator
 description: "Extrator CNC - Agente de IA para ativacao inteligente de leads via navegador web"
 publish_to: 'none'
-version: 1.0.0+1
+version: 2.0.0+2
 
 environment:
   sdk: ^3.9.2
