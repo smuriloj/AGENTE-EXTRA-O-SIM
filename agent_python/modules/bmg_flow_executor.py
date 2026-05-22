@@ -265,29 +265,60 @@ class BMGFlowExecutor:
 
             # 1.8 Clicar Entrar
             logger.info("Clicando 'Entrar'...")
-            async with self.page.expect_navigation(timeout=30000, wait_until="networkidle"):
-                if self.anti:
-                    await self.anti.human_click_element(self.page, "input[name='submit']")
-                else:
-                    await self.page.click("input[name='submit']")
+            if self.anti:
+                await self.anti.human_click_element(self.page, "input[name='submit']")
+            else:
+                await self.page.click("input[name='submit']")
 
-            # 1.9 Verificar resultado
-            current_url = self.page.url
-            if "dnabmg.help.com.br" in current_url and "cas/login" not in current_url:
+            # 1.9 Aguardar cadeia de redirects do CAS
+            # CAS faz: cas/login -> cas/login (POST) -> ticket -> dnabmg.help.com.br
+            # Precisamos esperar ate a URL final chegar
+            logger.info("Aguardando redirecionamentos CAS...")
+            login_success = False
+            for attempt in range(30):  # 30 x 1s = 30s max
+                await asyncio.sleep(1)
+                current_url = self.page.url
+                logger.info(f"  URL ({attempt+1}s): {current_url[:80]}...")
+                
+                # Sucesso: chegou no portal BMG
+                if "dnabmg.help.com.br" in current_url and "cas/login" not in current_url:
+                    login_success = True
+                    break
+                
+                # Ainda no CAS mas sem erro = redirect em andamento
+                if "cas/login" in current_url:
+                    # Verificar se ha mensagem de erro na pagina
+                    try:
+                        error_el = await self.page.query_selector("#erros > #msg")
+                        if error_el:
+                            error_text = await error_el.text_content()
+                            if error_text and error_text.strip():
+                                logger.error(f"Erro de login CAS: {error_text}")
+                                await self._take_screenshot("login_cas_error")
+                                return False
+                    except Exception:
+                        pass
+                    # Sem erro = aguardando redirect, continuar
+                    continue
+                
+                # URL diferente (intermediaria) = redirect em progresso
+                continue
+
+            if login_success:
                 logger.info("LOGIN BEM-SUCEDIDO!")
+                logger.info(f"  URL final: {self.page.url}")
                 self.is_logged_in = True
                 self.session_start = datetime.now()
+                
+                # Aguardar pagina carregar completamente
+                try:
+                    await self.page.wait_for_load_state("networkidle", timeout=15000)
+                except Exception:
+                    pass  # Timeout OK, pagina ja esta funcional
+                
                 return True
             else:
-                logger.error(f"Login falhou. URL: {current_url}")
-                # Verificar mensagem de erro
-                try:
-                    error_el = await self.page.query_selector("#erros > #msg")
-                    if error_el:
-                        error_text = await error_el.text_content()
-                        logger.error(f"Mensagem de erro: {error_text}")
-                except Exception:
-                    pass
+                logger.error(f"Login falhou apos 30s. URL: {self.page.url}")
                 await self._take_screenshot("login_failed")
                 return False
 
