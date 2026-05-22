@@ -269,9 +269,6 @@ class BMGFlowExecutor:
             # O JS do CAS intercepta submit, faz hash, e chama HTMLFormElement.prototype.submit
             logger.info("Clicando 'Entrar'...")
             
-            # Guardar URL antes do click
-            url_before = self.page.url
-            
             # Mover mouse humanamente ate o botao antes de clicar
             if self.anti:
                 try:
@@ -287,118 +284,134 @@ class BMGFlowExecutor:
                 except Exception:
                     pass
             
-            # Estrategia principal: Click nativo Playwright no botao submit
+            # Click nativo Playwright no botao submit
             # Isso dispara o event listener JS do CAS que faz o SHA-256
-            submit_ok = False
             try:
                 await self.page.click("input[name='submit']", timeout=5000)
-                logger.info("  Click Playwright no botao submit")
-                submit_ok = True
+                logger.info("  Click Playwright no botao submit - OK")
             except Exception as e1:
                 logger.warning(f"  Click submit falhou: {e1}")
-            
-            # Aguardar 3s para JS processar (hash + reCAPTCHA)
-            await asyncio.sleep(3)
-            
-            # Se URL nao mudou, tentar alternativas
-            if self.page.url == url_before:
-                logger.warning("  URL nao mudou - tentando Enter no campo senha...")
+                # Fallback unico: Enter no campo (timeout curto de 2s)
                 try:
-                    # Focar no campo de senha e pressionar Enter
-                    # Isso tambem dispara o evento submit do form
-                    await self.page.focus("#rawpassword")
-                    await asyncio.sleep(0.3)
+                    await self.page.focus("#rawpassword", timeout=2000)
                     await self.page.keyboard.press("Enter")
-                    logger.info("  Enter pressionado no campo senha")
-                except Exception as e2:
-                    logger.warning(f"  Enter falhou: {e2}")
-                
-                await asyncio.sleep(3)
-            
-            # Se AINDA nao mudou, forcar submit via JS
-            if self.page.url == url_before:
-                logger.warning("  Ainda na mesma URL - forcando submit via JS...")
-                try:
-                    result = await self.page.evaluate("""
-                        () => {
-                            try {
-                                // Simular o que o JS do CAS faz
-                                const raw = document.getElementById('rawpassword');
-                                const hidden = document.getElementById('password');
-                                const form = document.getElementById('fm1');
-                                
-                                if (raw && hidden && form) {
-                                    // Copiar senha pro hidden (CAS faz SHA-256, mas vamos tentar plain primeiro)
-                                    hidden.value = raw.value;
-                                    
-                                    // Tentar disparar o submit event (que ativa o hash JS do CAS)
-                                    const submitEvent = new Event('submit', {bubbles: true, cancelable: true});
-                                    form.dispatchEvent(submitEvent);
-                                    
-                                    return 'submit_dispatched';
-                                }
-                                return 'elements_not_found';
-                            } catch(e) {
-                                return 'error: ' + e.message;
-                            }
-                        }
-                    """)
-                    logger.info(f"  JS submit result: {result}")
-                except Exception as e3:
-                    logger.error(f"  JS submit falhou: {e3}")
-                
-                await asyncio.sleep(3)
+                    logger.info("  Fallback Enter no campo senha - OK")
+                except Exception:
+                    logger.warning("  Fallback Enter tambem falhou")
 
-            # 1.9 Aguardar cadeia de redirects do CAS
-            # CAS faz: cas/login -> cas/login (POST) -> ticket -> dnabmg.help.com.br
-            logger.info("Aguardando redirecionamentos CAS...")
+            # 1.9 DETECCAO INTELIGENTE DE LOGIN
+            # =============================================
+            # PROBLEMA ANTERIOR: checava apenas URL, que pode nao mudar durante
+            # redirect CAS. Perdia 35s em fallbacks inuteis.
+            #
+            # NOVA ESTRATEGIA: Checar se elementos do FORMULARIO de login
+            # desapareceram. Se #fm1 (form) ou #rawpassword sumiu, a pagina
+            # navegou = login FUNCIONOU, mesmo que URL ainda mostre cas/login.
+            #
+            # Tambem checar: texto da pagina (biometria, portal), titulo,
+            # URL (dnabmg), e mensagens de erro CAS.
+            # =============================================
+            logger.info("Detectando resultado do login...")
             login_success = False
-            for attempt in range(20):  # 20 x 1s = 20s max
+            
+            for attempt in range(30):  # 30 x 1s = 30s max
                 await asyncio.sleep(1)
-                current_url = self.page.url
                 
-                # Pegar titulo da pagina para diagnostico
+                current_url = self.page.url
                 try:
                     title = await self.page.title()
                 except Exception:
-                    title = "?"
+                    title = ""
                 
-                logger.info(f"  [{attempt+1}s] URL={current_url[:70]}  title={title[:40]}")
-                
-                # Sucesso: chegou no portal BMG
+                # --- CHECK 1: URL mudou para o portal BMG ---
                 if "dnabmg.help.com.br" in current_url and "cas/login" not in current_url:
+                    logger.info(f"  [{attempt+1}s] LOGIN OK! URL mudou para portal: {current_url[:80]}")
                     login_success = True
                     break
                 
-                # Sucesso alternativo: titulo mudou para algo do portal
-                if title and any(x in title.lower() for x in ["atendimento", "dashboard", "dna bmg", "home"]):
+                # --- CHECK 2: Titulo indica portal ---
+                if title and any(x in title.lower() for x in [
+                    "atendimento", "dashboard", "dna bmg", "home",
+                    "validação biométrica", "validacao biometrica", "biometr",
+                ]):
+                    logger.info(f"  [{attempt+1}s] LOGIN OK! Titulo indica portal: '{title[:50]}'")
                     login_success = True
                     break
                 
-                # Ainda no CAS - verificar erro
-                if "cas/login" in current_url:
-                    try:
-                        error_el = await self.page.query_selector("#erros > #msg")
-                        if error_el:
-                            error_text = await error_el.text_content()
-                            if error_text and error_text.strip():
-                                logger.error(f"Erro CAS: {error_text}")
-                                await self._take_screenshot("login_cas_error")
-                                return False
-                    except Exception:
-                        pass
+                # --- CHECK 3: Form de login DESAPARECEU (CHAVE!) ---
+                # Se #fm1 ou #rawpassword nao existem mais, a pagina navegou
+                try:
+                    form_exists = await self.page.query_selector("#fm1")
+                    rawpwd_exists = await self.page.query_selector("#rawpassword")
+                    
+                    if form_exists is None and rawpwd_exists is None:
+                        logger.info(f"  [{attempt+1}s] LOGIN OK! Form de login desapareceu (pagina navegou)")
+                        login_success = True
+                        break
+                except Exception:
+                    # Se query_selector falha, pagina pode estar navegando
+                    pass
+                
+                # --- CHECK 4: Texto da pagina indica que saiu do login ---
+                try:
+                    page_text = await self.page.inner_text("body")
+                    page_lower = page_text.lower()
+                    
+                    # Detectar tela de biometria (ainda pode estar em URL cas/)
+                    if any(ind in page_lower for ind in [
+                        "validação biométrica", "validacao biometrica",
+                        "biometri", "indicador direito", "pular",
+                    ]):
+                        logger.info(f"  [{attempt+1}s] LOGIN OK! Tela de biometria detectada no texto")
+                        login_success = True
+                        break
+                    
+                    # Detectar tela de atendimento/dashboard
+                    if any(ind in page_lower for ind in [
+                        "atendimento", "base de clientes", "simulação",
+                        "crédito na conta", "credito na conta",
+                    ]):
+                        logger.info(f"  [{attempt+1}s] LOGIN OK! Tela de portal detectada no texto")
+                        login_success = True
+                        break
+                except Exception:
+                    pass
+                
+                # --- CHECK 5: Erro do CAS (credenciais invalidas) ---
+                try:
+                    error_el = await self.page.query_selector("#erros > #msg")
+                    if error_el:
+                        error_text = await error_el.text_content()
+                        if error_text and error_text.strip():
+                            logger.error(f"  ERRO CAS: {error_text.strip()}")
+                            await self._take_screenshot("login_cas_error")
+                            return False
+                except Exception:
+                    pass
+                
+                # Log de progresso (a cada 5s para nao poluir)
+                if (attempt + 1) % 5 == 0:
+                    logger.info(
+                        f"  [{attempt+1}s] Aguardando... URL={current_url[:60]} "
+                        f"title={title[:30] if title else '?'}"
+                    )
 
             if login_success:
-                logger.info("LOGIN BEM-SUCEDIDO!")
-                logger.info(f"  URL final: {self.page.url}")
+                logger.info("=" * 40)
+                logger.info("  LOGIN BEM-SUCEDIDO!")
+                logger.info(f"  URL: {self.page.url[:80]}")
+                logger.info("=" * 40)
                 self.is_logged_in = True
                 self.session_start = datetime.now()
                 
-                # Aguardar pagina carregar completamente
+                # Screenshot de sucesso para debug
+                await self._take_screenshot("login_success")
+                
+                # Aguardar pagina estabilizar
                 try:
-                    await self.page.wait_for_load_state("networkidle", timeout=15000)
+                    await self.page.wait_for_load_state("networkidle", timeout=10000)
                 except Exception:
-                    pass  # Timeout OK, pagina ja esta funcional
+                    pass  # Timeout OK
                 
                 return True
             else:
@@ -416,47 +429,161 @@ class BMGFlowExecutor:
     # =========================================================================
 
     async def skip_biometric(self) -> bool:
-        """Detecta e pula tela de validacao biometrica"""
+        """Detecta e pula tela de validacao biometrica.
+        
+        NOTA: Pode ser chamada logo apos login. A pagina pode estar ainda
+        carregando, entao fazemos multiplas tentativas com espera.
+        A tela de biometria pode aparecer em qualquer URL (inclusive cas/).
+        """
         logger.info("=" * 60)
         logger.info("FASE 2: PULAR BIOMETRIA")
         logger.info("=" * 60)
 
         try:
+            # Esperar pagina estabilizar apos login
             await asyncio.sleep(2)
-            page_text = await self._get_page_text()
             
+            # Screenshot para debug
+            await self._take_screenshot("biometric_check")
+            
+            # Tentar detectar biometria ate 3 vezes (pagina pode estar carregando)
             biometric_indicators = [
-                "Validação Biométrica", "Validacao Biometrica",
-                "biometri", "Indicador Direito",
+                "validação biométrica", "validacao biometrica",
+                "biometri", "indicador direito",
+                "fingerprint", "digital",
             ]
             
-            is_biometric = any(ind.lower() in page_text.lower() for ind in biometric_indicators)
+            is_biometric = False
+            for check in range(3):
+                page_text = await self._get_page_text()
+                page_lower = page_text.lower()
+                
+                if any(ind in page_lower for ind in biometric_indicators):
+                    is_biometric = True
+                    break
+                
+                # Se ja esta no portal (atendimento), nao tem biometria
+                if any(x in page_lower for x in [
+                    "atendimento", "base de clientes", "simulação",
+                    "crédito na conta", "credito na conta",
+                ]):
+                    logger.info("Ja esta no portal (sem tela de biometria) - pulando fase")
+                    return True
+                
+                if check < 2:
+                    logger.info(f"  Biometria check {check+1}/3 - nao detectada, aguardando...")
+                    await asyncio.sleep(2)
             
             if not is_biometric:
-                logger.info("Tela de biometria nao detectada - pulando fase")
+                logger.info("Tela de biometria nao detectada apos 3 checks - pulando fase")
                 return True
 
-            logger.info("Tela de biometria detectada!")
+            logger.info(">>> TELA DE BIOMETRIA DETECTADA! Procurando botao PULAR...")
+            await self._take_screenshot("biometric_detected")
             await self._human_delay(500, 1000)
 
-            # Tentar clicar PULAR com seletores
+            # Estrategia 1: Seletores variados para o botao PULAR
             pular_selectors = [
                 "button:has-text('Pular')",
                 "button:has-text('PULAR')",
+                "button:has-text('pular')",
                 "a:has-text('Pular')",
+                "a:has-text('PULAR')",
                 "input[value='Pular']",
+                "input[value='PULAR']",
                 ".btn:has-text('Pular')",
+                ".btn:has-text('PULAR')",
+                "span:has-text('Pular')",
+                # Seletores mais genericos
+                "[class*='skip']",
+                "[class*='pular']",
+                "[id*='skip']",
+                "[id*='pular']",
             ]
             
             for sel in pular_selectors:
-                if await self._safe_click(sel, timeout=3000):
-                    logger.info("Botao PULAR clicado!")
-                    await asyncio.sleep(2)
-                    return True
+                try:
+                    element = await self.page.query_selector(sel)
+                    if element:
+                        is_visible = await element.is_visible()
+                        if is_visible:
+                            logger.info(f"  Botao PULAR encontrado via: {sel}")
+                            if self.anti:
+                                await self.anti.human_click_element(self.page, sel)
+                            else:
+                                await element.click()
+                            logger.info("  >>> PULAR CLICADO COM SUCESSO!")
+                            await asyncio.sleep(3)
+                            await self._take_screenshot("biometric_skipped")
+                            return True
+                except Exception:
+                    continue
 
-            # Fallback: Vision API para encontrar PULAR
-            logger.info("Usando Vision API para encontrar PULAR...")
-            return await self._vision_find_and_click("Pular")
+            # Estrategia 2: Procurar QUALQUER botao/link na pagina que contenha "pular"
+            logger.info("  Seletores nao encontraram PULAR - buscando em TODOS os elementos...")
+            try:
+                pular_found = await self.page.evaluate("""
+                    () => {
+                        // Buscar em todos os elementos clicaveis
+                        const clickables = document.querySelectorAll(
+                            'button, a, input[type="button"], input[type="submit"], [role="button"], span[onclick], div[onclick]'
+                        );
+                        for (const el of clickables) {
+                            const text = (el.textContent || el.value || '').trim().toLowerCase();
+                            if (text.includes('pular') || text.includes('skip')) {
+                                // Retornar coordenadas do centro do elemento
+                                const rect = el.getBoundingClientRect();
+                                if (rect.width > 0 && rect.height > 0) {
+                                    return {
+                                        found: true,
+                                        x: Math.round(rect.x + rect.width / 2),
+                                        y: Math.round(rect.y + rect.height / 2),
+                                        text: text.substring(0, 30),
+                                        tag: el.tagName.toLowerCase()
+                                    };
+                                }
+                            }
+                        }
+                        return { found: false };
+                    }
+                """)
+                
+                if pular_found and pular_found.get("found"):
+                    x = pular_found["x"]
+                    y = pular_found["y"]
+                    logger.info(
+                        f"  JS encontrou PULAR: tag={pular_found['tag']} "
+                        f"text='{pular_found['text']}' em ({x},{y})"
+                    )
+                    if self.anti:
+                        await self.anti.human_click(self.page, x, y)
+                    else:
+                        await self.page.mouse.click(x, y)
+                    logger.info("  >>> PULAR CLICADO VIA JS COM SUCESSO!")
+                    await asyncio.sleep(3)
+                    await self._take_screenshot("biometric_skipped_js")
+                    return True
+                else:
+                    logger.warning("  JS nao encontrou elemento PULAR")
+            except Exception as e:
+                logger.warning(f"  JS busca PULAR falhou: {e}")
+
+            # Estrategia 3: Vision API como ultimo recurso
+            logger.info("  Usando Vision API para encontrar PULAR...")
+            vision_result = await self._vision_find_and_click("Pular")
+            if vision_result:
+                logger.info("  >>> PULAR CLICADO VIA VISION!")
+                await asyncio.sleep(3)
+                await self._take_screenshot("biometric_skipped_vision")
+                return True
+            
+            # Nao conseguiu pular - screenshot e tentar continuar mesmo assim
+            logger.warning("  NAO CONSEGUIU CLICAR PULAR - tentando continuar...")
+            await self._take_screenshot("biometric_pular_not_found")
+            
+            # Esperar um pouco - talvez a tela de biometria tenha timeout
+            await asyncio.sleep(5)
+            return False
 
         except Exception as e:
             logger.error(f"Erro na biometria: {e}")
