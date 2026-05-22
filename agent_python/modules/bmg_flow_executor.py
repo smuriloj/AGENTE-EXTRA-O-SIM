@@ -104,6 +104,7 @@ class BMGFlowExecutor:
         self.consecutive_errors = 0
         self.max_consecutive_errors = 5
         self.vision_calls = 0
+        self.browser_alive = True  # Flag para detectar browser morto
         
         # Configuracoes
         self.screenshot_dir = config.get("screenshot_dir", "agent_python/screenshots")
@@ -191,11 +192,24 @@ class BMGFlowExecutor:
             logger.error(f"Falha screenshot: {e}")
             return ""
 
+    async def _is_browser_alive(self) -> bool:
+        """Verifica se o browser/page ainda esta ativo"""
+        try:
+            await self.page.title()
+            return True
+        except Exception:
+            self.browser_alive = False
+            logger.error("BROWSER MORTO - pagina/contexto fechado!")
+            return False
+
     async def _get_page_text(self) -> str:
         """Retorna texto visivel da pagina"""
         try:
             return await self.page.inner_text("body")
-        except Exception:
+        except Exception as e:
+            if "closed" in str(e).lower():
+                self.browser_alive = False
+                logger.error("BROWSER MORTO detectado em _get_page_text")
             return ""
 
     async def _is_element_visible(self, selector: str) -> bool:
@@ -1027,14 +1041,18 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             sub_clicked = False
             
-            # ESTRATEGIA 1: JS com normalizacao de acentos, area abaixo do nav
+            # ESTRATEGIA 1: JS com normalizacao, prefer <a> (confirmado pelo diagnostico)
+            # Logs v5.4: [a] (402,316) 326x39 | CNC Novo  ← ESTE eh o correto
+            # O DIV pai contem texto longo e score errado
             sub_clicked = await self._click_element_by_text_js(
-                nivel_2, area="below_nav", prefer_tag="td"
+                nivel_2, area="below_nav", prefer_tag="a"
             )
             
-            # ESTRATEGIA 2: JS sem filtro
+            # ESTRATEGIA 2: JS sem filtro, prefer <a>
             if not sub_clicked:
-                sub_clicked = await self._click_element_by_text_js(nivel_2, area="all")
+                sub_clicked = await self._click_element_by_text_js(
+                    nivel_2, area="all", prefer_tag="a"
+                )
             
             # ESTRATEGIA 3: Seletores Playwright
             if not sub_clicked:
@@ -1084,6 +1102,12 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
         result = ClientResult(success=False)
 
         try:
+            # CHECK: Browser ainda vivo?
+            if not await self._is_browser_alive():
+                result.status = "error"
+                result.error_message = "Browser fechado"
+                return result
+
             # 4.1 FECHAR POPUPS
             logger.info("4.1 Verificando popups...")
             popups_closed = await self._close_all_popups()
@@ -1113,12 +1137,30 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             logger.info("4.4 Clicando SIMULAR...")
             await self._human_delay(300, 600)
             
+            # DIAGNOSTICO: O botao Simular no portal BMG eh <button>, nao <input>
+            # Logs v5.4 mostraram: [button] (1186, 448) 66x31 | Simular
             simular_clicked = False
-            for sel in ["input[value='Simular']", "button:has-text('Simular')"]:
-                if await self._safe_click(sel, timeout=5000):
+            
+            # Prioridade 1: <button> (confirmado pelo diagnostico)
+            for sel in [
+                "button:has-text('Simular')",
+                "button.btn:has-text('Simular')",
+                ".btn-warning:has-text('Simular')",  # Botao laranja do BMG
+                "input[value='Simular']",
+            ]:
+                if await self._safe_click(sel, timeout=3000):
                     simular_clicked = True
+                    logger.info(f"  Simular clicado via: {sel}")
                     break
             
+            # Prioridade 2: JS com busca por texto
+            if not simular_clicked:
+                logger.info("  Tentando JS para clicar Simular...")
+                simular_clicked = await self._click_element_by_text_js(
+                    "Simular", area="below_nav", prefer_tag="button"
+                )
+            
+            # Prioridade 3: safe_click_text generico
             if not simular_clicked:
                 simular_clicked = await self._safe_click_text("Simular")
 
@@ -1126,8 +1168,11 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 logger.error("  Falha ao clicar SIMULAR")
                 result.status = "error"
                 result.error_message = "Nao conseguiu clicar SIMULAR"
+                await self._take_screenshot("simular_failed")
                 await self._click_desistir()
                 return result
+            
+            logger.info("  >>> SIMULAR CLICADO!")
 
             # 4.5 ESPERAR RESULTADO
             logger.info("4.5 Aguardando resultado da simulacao...")
@@ -1546,7 +1591,10 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
     async def _check_simular_enabled(self) -> bool:
         """Verifica se SIMULAR esta habilitado"""
         simular_selectors = [
-            "input[value='Simular']", "button:has-text('Simular')",
+            "button:has-text('Simular')",
+            "button.btn:has-text('Simular')",
+            ".btn-warning:has-text('Simular')",
+            "input[value='Simular']",
         ]
         
         for sel in simular_selectors:
@@ -1670,38 +1718,80 @@ Retorne JSON:
     # =========================================================================
 
     async def _click_desistir(self) -> bool:
-        """Clica DESISTIR e confirma dialog"""
+        """Clica DESISTIR e confirma dialog.
+        
+        NOTA: No portal BMG, Desistir eh um <button>, nao <input>.
+        Logs v5.4 confirmaram que input[value='Desistir'] falha com timeout.
+        """
         try:
+            # Verificar browser vivo
+            if not await self._is_browser_alive():
+                return False
+            
             await self._human_delay(300, 600)
             
             clicked = False
-            for sel in ["input[value='Desistir']", "button:has-text('Desistir')"]:
-                if await self._safe_click(sel, timeout=5000):
+            # Prioridade: <button> primeiro (confirmado pelo portal)
+            for sel in [
+                "button:has-text('Desistir')",
+                "button.btn:has-text('Desistir')",
+                ".btn-default:has-text('Desistir')",
+                "input[value='Desistir']",
+            ]:
+                if await self._safe_click(sel, timeout=3000):
                     clicked = True
+                    logger.info(f"  Desistir clicado via: {sel}")
                     break
             
+            # Fallback: JS
+            if not clicked:
+                logger.info("  Tentando JS para clicar Desistir...")
+                clicked = await self._click_element_by_text_js(
+                    "Desistir", area="below_nav", prefer_tag="button"
+                )
+            
+            # Fallback: safe_click_text
             if not clicked:
                 clicked = await self._safe_click_text("Desistir")
             
             if not clicked:
                 logger.error("Nao encontrou botao DESISTIR")
+                await self._take_screenshot("desistir_not_found")
                 return False
 
+            logger.info("  >>> DESISTIR CLICADO!")
+
             # Esperar dialog de confirmacao
-            await asyncio.sleep(1)
+            await asyncio.sleep(2)
             
+            # Fechar popups de confirmacao (Finalizar Atendimento)
             page_text = await self._get_page_text()
-            if any(t in page_text for t in ["Finalizar Atendimento", "deseja desistir"]):
+            if any(t in page_text for t in ["Finalizar Atendimento", "deseja desistir", "Confirmar"]):
                 logger.info("  Dialog 'Finalizar Atendimento' detectado")
                 await self._human_delay(300, 500)
                 
-                confirmed = await self._safe_click_text("Confirmar")
+                # Tentar Confirmar com multiplas estrategias
+                confirmed = False
+                for sel in [
+                    "button:has-text('Confirmar')",
+                    ".modal button:has-text('Confirmar')",
+                    ".modal-footer button:has-text('Confirmar')",
+                    ".btn-primary:has-text('Confirmar')",
+                ]:
+                    if await self._safe_click(sel, timeout=3000):
+                        confirmed = True
+                        logger.info(f"  Confirmar clicado via: {sel}")
+                        break
+                
+                if not confirmed:
+                    confirmed = await self._safe_click_text("Confirmar")
+                
                 if confirmed:
-                    logger.info("  Desistencia confirmada")
+                    logger.info("  >>> DESISTENCIA CONFIRMADA!")
                     await asyncio.sleep(2)
                     return True
                 else:
-                    logger.warning("  Nao encontrou Confirmar")
+                    logger.warning("  Nao encontrou Confirmar - tentando Fechar")
                     await self._safe_click_text("Fechar")
                     return False
             
@@ -1709,6 +1799,8 @@ Retorne JSON:
             return True
 
         except Exception as e:
+            if "closed" in str(e).lower():
+                self.browser_alive = False
             logger.error(f"Erro ao desistir: {e}")
             return False
 
@@ -1821,6 +1913,11 @@ Retorne JSON:
 
             # FASE 4-8: Loop de processamento
             for client_num in range(1, max_clients + 1):
+                # VERIFICAR BROWSER VIVO antes de tudo
+                if not self.browser_alive or not await self._is_browser_alive():
+                    logger.critical("BROWSER MORTO - encerrando sessao!")
+                    break
+
                 logger.info(f"\n{'#' * 60}")
                 logger.info(f"  CLIENTE {client_num}/{max_clients}")
                 logger.info(f"{'#' * 60}")

@@ -5,7 +5,7 @@ color 0E
 
 echo.
 echo  ========================================
-echo   EXTRATOR CNC v5.4 - Agente de Ativacao
+echo   EXTRATOR CNC v5.5 - Agente de Ativacao
 echo  ========================================
 echo  (Ctrl+C para parar)
 echo.
