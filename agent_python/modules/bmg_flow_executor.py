@@ -654,15 +654,23 @@ class BMGFlowExecutor:
     # FASE 3: SELECIONAR BALDE
     # =========================================================================
 
-    async def _click_element_by_text_js(self, search_text: str, timeout: int = 3) -> bool:
+    async def _click_element_by_text_js(
+        self, search_text: str, area: str = "all", prefer_tag: str = ""
+    ) -> bool:
         """Busca e clica em elemento por texto usando JS com normalizacao de acentos.
         
         Usa normalize('NFD') para comparar textos sem acentos, resolvendo o
         problema 'Credito na Conta' vs 'Crédito na Conta'.
+        
+        Args:
+            search_text: Texto para buscar
+            area: "all" = toda pagina, "table" = apenas dentro de tables/tree,
+                  "below_nav" = abaixo do menu de navegacao (y > 100)
+            prefer_tag: Preferir tags especificas ("td", "span", etc.)
         """
         try:
             js_result = await self.page.evaluate("""
-                (searchText) => {
+                ([searchText, area, preferTag]) => {
                     // Funcao para normalizar acentos
                     const normalize = (s) => s.normalize('NFD')
                         .replace(/[\u0300-\u036f]/g, '')
@@ -675,49 +683,78 @@ class BMGFlowExecutor:
                     const tags = 'td, th, span, a, div, li, label, p, button, input';
                     const elements = document.querySelectorAll(tags);
                     
-                    // Coletar matches com tamanho do texto (menor = mais especifico)
+                    // Coletar matches
                     const matches = [];
                     for (const el of elements) {
                         const rawText = (el.textContent || el.value || '').trim();
                         const normText = normalize(rawText);
                         
-                        if (normText.includes(target) && el.offsetWidth > 0 && el.offsetHeight > 0) {
-                            const rect = el.getBoundingClientRect();
-                            if (rect.width > 5 && rect.height > 5 && rect.y > 0 && rect.y < window.innerHeight) {
-                                matches.push({
-                                    x: Math.round(rect.x + rect.width / 2),
-                                    y: Math.round(rect.y + rect.height / 2),
-                                    tag: el.tagName.toLowerCase(),
-                                    text: rawText.substring(0, 60),
-                                    textLen: rawText.length,
-                                    w: Math.round(rect.width),
-                                    h: Math.round(rect.height),
-                                });
-                            }
+                        if (!normText.includes(target)) continue;
+                        if (el.offsetWidth <= 0 || el.offsetHeight <= 0) continue;
+                        
+                        const rect = el.getBoundingClientRect();
+                        if (rect.y <= 0 || rect.y >= window.innerHeight) continue;
+                        if (rect.width < 5 || rect.height < 5) continue;
+                        
+                        // Filtro de area
+                        if (area === 'below_nav' && rect.y < 100) continue;
+                        if (area === 'table') {
+                            // Verificar se esta dentro de uma table ou tree
+                            const inTable = el.closest('table, [class*="tree"], [class*="balde"], [class*="base"], [role="tree"], [role="grid"]');
+                            if (!inTable) continue;
                         }
+                        
+                        // Score: preferir texto exato (= target) e tag especifico
+                        let score = rawText.length;  // Menor texto = melhor (mais especifico)
+                        if (normText === target) score -= 1000;  // Texto exato: prioridade maxima
+                        if (preferTag && el.tagName.toLowerCase() === preferTag) score -= 500;
+                        // Penalizar elementos do nav/header
+                        if (el.closest('nav, header, .navbar, [class*="menu"]')) score += 2000;
+                        
+                        matches.push({
+                            x: Math.round(rect.x + rect.width / 2),
+                            y: Math.round(rect.y + rect.height / 2),
+                            tag: el.tagName.toLowerCase(),
+                            text: rawText.substring(0, 60),
+                            textLen: rawText.length,
+                            score: score,
+                            w: Math.round(rect.width),
+                            h: Math.round(rect.height),
+                            inNav: !!el.closest('nav, header, .navbar, [class*="menu"]'),
+                        });
                     }
                     
                     if (matches.length === 0) return { found: false, matches: [] };
                     
-                    // Ordenar: preferir elemento mais especifico (texto mais curto)
-                    matches.sort((a, b) => a.textLen - b.textLen);
+                    // Ordenar por score (menor = melhor)
+                    matches.sort((a, b) => a.score - b.score);
                     
                     return {
                         found: true,
                         total: matches.length,
                         best: matches[0],
-                        all: matches.slice(0, 5),
+                        all: matches.slice(0, 8),
                     };
                 }
-            """, search_text)
+            """, [search_text, area, prefer_tag])
             
             if js_result and js_result.get("found"):
                 best = js_result["best"]
+                all_matches = js_result.get("all", [])
+                
+                # Log todos os matches para diagnostico
                 logger.info(
-                    f"  JS encontrou '{search_text}': tag={best['tag']} "
-                    f"text='{best['text']}' em ({best['x']},{best['y']}) "
-                    f"[{js_result['total']} matches]"
+                    f"  JS encontrou '{search_text}': {js_result['total']} matches. "
+                    f"BEST: tag={best['tag']} text='{best['text']}' "
+                    f"em ({best['x']},{best['y']}) score={best['score']} "
+                    f"inNav={best.get('inNav', '?')}"
                 )
+                for i, m in enumerate(all_matches[1:5], 2):
+                    logger.info(
+                        f"    match #{i}: tag={m['tag']} text='{m['text']}' "
+                        f"({m['x']},{m['y']}) score={m['score']} inNav={m.get('inNav', '?')}"
+                    )
+                
                 x, y = best["x"], best["y"]
                 if self.anti:
                     await self.anti.human_click(self.page, x, y)
@@ -725,7 +762,7 @@ class BMGFlowExecutor:
                     await self.page.mouse.click(x, y)
                 return True
             else:
-                logger.info(f"  JS nao encontrou '{search_text}'")
+                logger.info(f"  JS nao encontrou '{search_text}' (area={area})")
                 return False
                 
         except Exception as e:
@@ -886,32 +923,54 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             await self._human_delay(500, 1000)
 
-            # 3.1 Clicar no balde nivel 1 (com normalizacao de acentos)
+            # 3.1 Primeiro, precisamos encontrar e clicar no MENU "Atendimento"
+            # O portal BMG tem um menu horizontal: Home | Principal | Indicadores | ... | Atendimento
+            # Precisamos clicar em "Atendimento" para expandir a tela de baldes
+            # POREM: se ja estamos na tela de baldes (texto "Escolha uma base"), pular
+            logger.info("Verificando se menu Atendimento precisa ser clicado...")
+            page_text_lower = (await self._get_page_text()).lower()
+            
+            if "escolha uma base" not in page_text_lower:
+                logger.info("  Tela de baldes nao visivel - clicando menu Atendimento...")
+                await self._click_element_by_text_js("Atendimento", area="all", prefer_tag="a")
+                await asyncio.sleep(3)
+                await self._take_screenshot("after_atendimento_click")
+            else:
+                logger.info("  Tela de baldes ja visivel (Escolha uma base)")
+
+            # 3.2 Clicar no balde nivel 1 (com normalizacao de acentos)
             logger.info(f"Clicando no balde: '{nivel_1}'")
-            
-            # Variantes com/sem acento
-            nivel_1_variants = [nivel_1]
-            # Adicionar variante com acentos se o original nao tem
-            accent_map = {"Credito": "Crédito", "credito": "crédito"}
-            for sem, com in accent_map.items():
-                if sem in nivel_1 and com not in nivel_1:
-                    nivel_1_variants.append(nivel_1.replace(sem, com))
-            # Adicionar variante sem acentos se o original tem
-            import unicodedata
-            nivel_1_norm = unicodedata.normalize('NFD', nivel_1)
-            nivel_1_no_accent = ''.join(c for c in nivel_1_norm if unicodedata.category(c) != 'Mn')
-            if nivel_1_no_accent != nivel_1:
-                nivel_1_variants.append(nivel_1_no_accent)
-            
-            logger.info(f"  Variantes de busca: {nivel_1_variants}")
             
             balde_clicked = False
             
-            # ESTRATEGIA 1: JS com normalizacao de acentos (mais robusto)
-            balde_clicked = await self._click_element_by_text_js(nivel_1)
+            # ESTRATEGIA 1: JS com normalizacao de acentos FILTRANDO area abaixo do nav
+            # Isso evita clicar em menus de navegacao que contem texto similar
+            balde_clicked = await self._click_element_by_text_js(
+                nivel_1, area="below_nav", prefer_tag="td"
+            )
             
-            # ESTRATEGIA 2: Seletores Playwright com variantes
+            # ESTRATEGIA 2: JS sem filtro de area (mais amplo)
             if not balde_clicked:
+                logger.info(f"  Tentando busca JS sem filtro de area...")
+                balde_clicked = await self._click_element_by_text_js(
+                    nivel_1, area="all", prefer_tag="td"
+                )
+            
+            # ESTRATEGIA 3: Seletores Playwright com variantes de acento
+            if not balde_clicked:
+                nivel_1_variants = [nivel_1]
+                accent_map = {"Credito": "Crédito", "credito": "crédito"}
+                for sem, com in accent_map.items():
+                    if sem in nivel_1 and com not in nivel_1:
+                        nivel_1_variants.append(nivel_1.replace(sem, com))
+                nivel_1_norm = unicodedata.normalize('NFD', nivel_1)
+                nivel_1_no_accent = ''.join(
+                    c for c in nivel_1_norm if unicodedata.category(c) != 'Mn'
+                )
+                if nivel_1_no_accent != nivel_1:
+                    nivel_1_variants.append(nivel_1_no_accent)
+                
+                logger.info(f"  Tentando seletores Playwright com variantes: {nivel_1_variants}")
                 for variant in nivel_1_variants:
                     for sel_template in [
                         "td:has-text('{}')",
@@ -934,9 +993,9 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                     if balde_clicked:
                         break
 
-            # ESTRATEGIA 3: Vision API especializada para baldes
+            # ESTRATEGIA 4: Vision API especializada para baldes
             if not balde_clicked:
-                logger.warning(f"  Seletores e JS falharam - tentando Vision para '{nivel_1}'")
+                logger.warning(f"  Todas estrategias falharam - tentando Vision para '{nivel_1}'")
                 balde_clicked = await self._vision_find_and_click_balde(nivel_1)
 
             if not balde_clicked:
@@ -947,34 +1006,41 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             logger.info(f"  >>> Balde nivel 1 '{nivel_1}' clicado!")
             await self._take_screenshot("balde_nivel1_clicked")
 
-            # 3.2 Esperar sub-menu expandir
+            # 3.3 Esperar sub-menu expandir
             logger.info("Esperando sub-menu abrir...")
             await asyncio.sleep(3)
             
             # Diagnostico apos expandir
             await self._diagnose_page_elements()
+            await self._take_screenshot("balde_after_expand")
 
-            # 3.3 Clicar no sub-balde
+            # 3.4 Clicar no sub-balde
             logger.info(f"Clicando no sub-balde: '{nivel_2}'")
             await self._human_delay(300, 600)
             
             sub_clicked = False
             
-            # ESTRATEGIA 1: JS com normalizacao de acentos
-            sub_clicked = await self._click_element_by_text_js(nivel_2)
+            # ESTRATEGIA 1: JS com normalizacao de acentos, area abaixo do nav
+            sub_clicked = await self._click_element_by_text_js(
+                nivel_2, area="below_nav", prefer_tag="td"
+            )
             
-            # ESTRATEGIA 2: Seletores Playwright
+            # ESTRATEGIA 2: JS sem filtro
+            if not sub_clicked:
+                sub_clicked = await self._click_element_by_text_js(nivel_2, area="all")
+            
+            # ESTRATEGIA 3: Seletores Playwright
             if not sub_clicked:
                 sub_clicked = await self._safe_click_text(nivel_2)
             
-            # ESTRATEGIA 3: Scroll e tentar novamente
+            # ESTRATEGIA 4: Scroll e tentar novamente
             if not sub_clicked:
                 logger.info("  Tentando scroll na pagina...")
                 await self.page.evaluate("window.scrollBy(0, 200)")
                 await asyncio.sleep(1)
-                sub_clicked = await self._click_element_by_text_js(nivel_2)
+                sub_clicked = await self._click_element_by_text_js(nivel_2, area="all")
 
-            # ESTRATEGIA 4: Vision API
+            # ESTRATEGIA 5: Vision API
             if not sub_clicked:
                 logger.info(f"  Usando Vision para encontrar '{nivel_2}'...")
                 sub_clicked = await self._vision_find_and_click_balde(nivel_2)
