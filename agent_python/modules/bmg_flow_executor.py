@@ -2164,12 +2164,24 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
     # =========================================================================
 
     async def _close_all_popups(self) -> int:
-        """Fecha todos os popups usando Vision + Rules"""
+        """Fecha todos os popups usando 7 estrategias escalonadas.
+        
+        v6.0 — SISTEMA AGRESSIVO DE FECHAMENTO DE POPUPS
+        
+        ESTRATEGIAS (em ordem):
+        0. Escape key (mais rapido — funciona em 90% dos modais)
+        1. Seletores CSS expandidos (OK/Fechar/Confirmar/X/data-dismiss)
+        2. JS: buscar QUALQUER botao visivel dentro de modal
+        3. JS: buscar botao X / close / × especificamente
+        4. Vision + Rules (IA para popup desconhecido)
+        5. Click no .modal-backdrop (overlay escuro)
+        6. Click no centro da tela + Escape final
+        """
         popups_closed = 0
         max_attempts = 10
         
         for attempt in range(max_attempts):
-            # Detectar popup (seletores primeiro, depois Vision)
+            # Detectar popup (seletores primeiro, depois texto)
             popup_detected = await self._detect_popup()
             
             if not popup_detected:
@@ -2180,23 +2192,64 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             # Screenshot para diagnostico
             await self._take_screenshot(f"popup_detected_{attempt + 1}")
             
-            # Estrategia 1: Tentar fechar com seletores conhecidos
-            closed = await self._try_close_popup_selectors()
+            closed = False
             
+            # EST.0: Escape key — funciona na maioria dos modais Bootstrap/Angular
             if not closed:
-                # Estrategia 2: Usar Vision + Rules para decidir
-                closed = await self._try_close_popup_intelligent()
+                logger.info("  EST.0: Escape key...")
+                try:
+                    await self.page.keyboard.press("Escape")
+                    await asyncio.sleep(0.8)
+                    # Verificar se popup sumiu
+                    still_open = await self._detect_popup()
+                    if not still_open:
+                        logger.info("  >>> Popup fechado via Escape key!")
+                        closed = True
+                except Exception as e:
+                    logger.debug(f"  Escape falhou: {e}")
             
+            # EST.1: Seletores CSS expandidos (OK/Fechar/Confirmar/X)
             if not closed:
-                # Estrategia 3: Buscar QUALQUER botao visivel dentro de modal via JS
-                logger.info("  Tentando JS para encontrar botao dentro do modal...")
+                logger.info("  EST.1: Seletores CSS expandidos...")
+                closed = await self._try_close_popup_selectors()
+            
+            # EST.2: JS buscar QUALQUER botao de acao dentro de modal
+            if not closed:
+                logger.info("  EST.2: JS buscar botao de acao em modal...")
                 closed = await self._try_close_popup_js()
             
+            # EST.3: JS buscar especificamente botao X/close/×
             if not closed:
-                # Estrategia 4: Clicar fora do modal
-                logger.info("  Tentando clicar fora do modal...")
-                await self.page.click("body", position={"x": 10, "y": 10})
-                await asyncio.sleep(0.5)
+                logger.info("  EST.3: JS buscar botao X/close...")
+                closed = await self._try_close_popup_x_button()
+            
+            # EST.4: Vision + Rules (IA)
+            if not closed:
+                logger.info("  EST.4: Vision + Rules (IA)...")
+                closed = await self._try_close_popup_intelligent()
+            
+            # EST.5: Click no .modal-backdrop (overlay escuro atras do modal)
+            if not closed:
+                logger.info("  EST.5: Click no backdrop do modal...")
+                closed = await self._try_close_popup_backdrop()
+            
+            # EST.6: ULTIMO RECURSO — click centro tela + Escape
+            if not closed:
+                logger.info("  EST.6: Ultimo recurso — click centro + Escape...")
+                try:
+                    viewport = await self.page.evaluate("() => ({w: window.innerWidth, h: window.innerHeight})")
+                    cx = viewport.get("w", 1200) // 2
+                    cy = viewport.get("h", 800) // 2
+                    # Tentar clicar fora do modal (area ao redor)
+                    await self.page.mouse.click(cx + 400, cy)
+                    await asyncio.sleep(0.3)
+                    await self.page.keyboard.press("Escape")
+                    await asyncio.sleep(0.5)
+                    # Tentar no canto inferior direito (longe de navbar)
+                    await self.page.mouse.click(cx + 400, cy + 300)
+                    await asyncio.sleep(0.3)
+                except Exception as e:
+                    logger.debug(f"  Ultimo recurso falhou: {e}")
             
             popups_closed += 1
             await asyncio.sleep(1)  # Esperar animacao do modal fechar
@@ -2279,54 +2332,99 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
         return False
 
     async def _try_close_popup_selectors(self) -> bool:
-        """Tenta fechar popup com seletores conhecidos.
+        """Tenta fechar popup com seletores conhecidos (v6.0 EXPANDIDO).
         
         ORDEM DE PRIORIDADE:
         1. Botoes 'OK' (popup 'Atencao: prova de vida' do BMG)
         2. Botoes 'Fechar' (popups 'Script de Atendimento', 'Cliente vulneravel')
         3. Botoes 'Confirmar' (popup 'Finalizar Atendimento')
-        4. Botoes de fechar genericos (X, close, aria-label)
-        5. SweetAlert2 / Bootbox buttons
+        4. Botoes de fechar genericos (X, close, ×, aria-label, data-dismiss)
+        5. SweetAlert2 / Bootbox / Angular Material buttons
+        6. Fallback: qualquer botao visivel dentro do modal-footer
         """
         close_selectors = [
             # === OK buttons (PRIORIDADE MAXIMA - popup 'Atencao') ===
+            ".modal.show button:has-text('OK')",
+            ".modal[style*='display: block'] button:has-text('OK')",
+            "[role='dialog'] button:has-text('OK')",
             "button:has-text('OK')",
             "button:has-text('Ok')",
             "button:has-text('ok')",
             ".modal button:has-text('OK')",
             ".modal-footer button:has-text('OK')",
-            ".swal2-confirm",                          # SweetAlert2 confirm
-            ".bootbox-accept",                          # Bootbox accept
             "input[value='OK']",
             "input[value='Ok']",
+            # === SweetAlert2 (muito usado em portais bancarios) ===
+            ".swal2-confirm",
+            ".swal2-actions button.swal2-confirm",
+            ".swal2-close",
+            # === Bootbox ===
+            ".bootbox-accept",
+            ".bootbox-close-button",
             # === Fechar buttons ===
+            ".modal.show button:has-text('Fechar')",
+            ".modal[style*='display: block'] button:has-text('Fechar')",
+            "[role='dialog'] button:has-text('Fechar')",
             "button:has-text('Fechar')",
             ".modal button:has-text('Fechar')",
             ".modal-footer button:has-text('Fechar')",
             # === Confirmar buttons ===
+            ".modal.show button:has-text('Confirmar')",
+            "[role='dialog'] button:has-text('Confirmar')",
             "button:has-text('Confirmar')",
             ".modal button:has-text('Confirmar')",
             ".modal-footer button:has-text('Confirmar')",
-            # === Generic close buttons ===
-            "button.close", ".close",
-            "[aria-label='Close']",
-            ".modal-header .close",
+            # === Entendi / Entendido ===
+            "button:has-text('Entendi')",
+            "button:has-text('Entendido')",
+            ".modal button:has-text('Entendi')",
+            # === Cancelar ===
+            "button:has-text('Cancelar')",
+            ".modal button:has-text('Cancelar')",
+            # === Generic close buttons (X / × / data-dismiss) ===
+            "button.close[data-dismiss='modal']",
+            "button[data-dismiss='modal']",
+            "button[data-bs-dismiss='modal']",          # Bootstrap 5
             ".modal-header button.close",
+            ".modal-header .close",
+            "button.close",
+            ".close",
+            "[aria-label='Close']",
+            "[aria-label='close']",
+            "[aria-label='Fechar']",
+            # === Botao com × (unicode multiplication sign) ===
+            "button:has-text('×')",
+            "button:has-text('✕')",
+            "button:has-text('✖')",
+            "button:has-text('╳')",
+            # === Angular Material / PrimeNG / Custom ===
+            "mat-dialog-actions button",
+            ".p-dialog-header-close",
+            ".ui-dialog-titlebar-close",
+            ".cdk-overlay-backdrop",
             # === Fallback - qualquer botao visivel dentro do modal ===
             ".modal-footer button.btn-primary",
+            ".modal-footer button.btn-success",
             ".modal-footer button.btn-warning",
+            ".modal-footer button.btn-info",
             ".modal-footer button.btn-default",
+            ".modal-footer button.btn-secondary",
+            ".modal-footer button",                     # QUALQUER botao no footer
+            ".modal-body button.btn-primary",
+            ".modal-body button.btn",
+            # === Ultimo: qualquer botao dentro de dialog visivel ===
+            "[role='dialog'] button.btn-primary",
+            "[role='dialog'] button",
         ]
         
         for sel in close_selectors:
             try:
                 element = await self.page.query_selector(sel)
                 if element and await element.is_visible():
-                    if self.anti:
-                        await self.anti.human_click_element(self.page, sel)
-                    else:
-                        await element.click()
-                    logger.info(f"  Popup fechado via: {sel}")
+                    # Usar JS click para evitar hover interference
+                    await element.click()
+                    logger.info(f"  >>> Popup fechado via seletor: {sel}")
+                    await asyncio.sleep(0.5)
                     return True
             except Exception:
                 continue
@@ -2334,84 +2432,325 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
         return False
 
     async def _try_close_popup_js(self) -> bool:
-        """Busca e clica em QUALQUER botao de acao dentro de modal via JS.
+        """v6.0 AGRESSIVO: Busca QUALQUER botao clicavel dentro de modal via JS.
         
-        Fallback quando seletores Playwright nao encontram o botao.
-        Busca botoes com texto OK/Fechar/Confirmar/Cancelar dentro de
-        elementos de modal visiveis.
+        DUAS FASES:
+        1. Buscar botoes com textos de fechar conhecidos (ok/fechar/confirmar/etc)
+        2. Se nao achar, buscar QUALQUER botao visivel dentro de modal (prioriza menor)
+        
+        Usa el.click() puro (sem mouse movement) para evitar hover interference.
         """
         try:
             result = await self.page.evaluate("""
                 () => {
-                    // Textos de botao que fecham popups (ordem de prioridade)
-                    const closeTexts = ['ok', 'fechar', 'confirmar', 'cancelar', 'close', 'entendi'];
-                    
-                    // Buscar em contextos de modal
-                    const modalContexts = [
-                        ...document.querySelectorAll('.modal.show, .modal[style*="display: block"], [role="dialog"], .swal2-container, .bootbox, .ui-dialog'),
-                        document.body  // Fallback: qualquer botao visivel
+                    // === FASE 1: Textos de fechar conhecidos (prioridade) ===
+                    const closeTexts = [
+                        'ok', 'fechar', 'confirmar', 'cancelar', 'close', 
+                        'entendi', 'entendido', 'sim', 'aceitar', 'concordo',
+                        'prosseguir', 'continuar', 'dismiss', 'got it', 'accept'
                     ];
                     
-                    for (const ctx of modalContexts) {
-                        if (!ctx) continue;
-                        
-                        // Buscar todos os botoes dentro do contexto
-                        const buttons = ctx.querySelectorAll('button, input[type="button"], input[type="submit"], a.btn, .btn');
-                        
-                        for (const btn of buttons) {
-                            const text = (btn.textContent || btn.value || '').trim().toLowerCase();
-                            if (!text) continue;
-                            
-                            // Verificar se o texto do botao corresponde a um texto de fechar
-                            const isCloseBtn = closeTexts.some(ct => text === ct || text.includes(ct));
-                            if (!isCloseBtn) continue;
-                            
-                            // Verificar visibilidade
-                            const rect = btn.getBoundingClientRect();
-                            if (rect.width <= 0 || rect.height <= 0) continue;
-                            if (rect.y <= 0 || rect.y >= window.innerHeight) continue;
-                            
-                            // Verificar se nao esta escondido
-                            const style = window.getComputedStyle(btn);
-                            if (style.display === 'none' || style.visibility === 'hidden') continue;
-                            
-                            return {
-                                found: true,
-                                x: Math.round(rect.x + rect.width / 2),
-                                y: Math.round(rect.y + rect.height / 2),
-                                text: (btn.textContent || btn.value || '').trim().substring(0, 30),
-                                tag: btn.tagName.toLowerCase(),
-                                inModal: ctx !== document.body,
-                            };
+                    // Contextos de modal (mais especifico primeiro)
+                    const modalSelectors = [
+                        '.modal.show', '.modal.in', '.modal[style*="display: block"]',
+                        '[role="dialog"]', '.swal2-container', '.swal2-popup',
+                        '.bootbox', '.ui-dialog', '.cdk-overlay-pane',
+                        '.modal-content', '.p-dialog'
+                    ];
+                    
+                    const modalContexts = [];
+                    for (const sel of modalSelectors) {
+                        const els = document.querySelectorAll(sel);
+                        for (const el of els) {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                modalContexts.push(el);
+                            }
                         }
                     }
-                    return { found: false };
+                    
+                    // Helper: verificar se elemento esta visivel
+                    function isVisible(el) {
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) return false;
+                        if (rect.y < 0 || rect.y >= window.innerHeight) return false;
+                        if (rect.x < 0 || rect.x >= window.innerWidth) return false;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden') return false;
+                        if (parseFloat(style.opacity) < 0.1) return false;
+                        return true;
+                    }
+                    
+                    // Helper: obter texto limpo
+                    function cleanText(el) {
+                        return (el.textContent || el.value || el.getAttribute('aria-label') || '').trim();
+                    }
+                    
+                    let allCandidates = [];
+                    
+                    // Buscar em modais primeiro, depois body
+                    const searchContexts = [...modalContexts, document.body];
+                    
+                    for (const ctx of searchContexts) {
+                        if (!ctx) continue;
+                        const isModal = ctx !== document.body;
+                        
+                        // Buscar TODOS os elementos clicaveis
+                        const clickables = ctx.querySelectorAll(
+                            'button, input[type="button"], input[type="submit"], ' +
+                            'a.btn, .btn, [role="button"], a[data-dismiss], ' +
+                            'button[data-dismiss], button[data-bs-dismiss]'
+                        );
+                        
+                        for (const btn of clickables) {
+                            if (!isVisible(btn)) continue;
+                            
+                            const rawText = cleanText(btn);
+                            const text = rawText.toLowerCase();
+                            if (text.length > 100) continue;  // Ignorar textos muito longos
+                            
+                            let score = 5000;  // Score base alto
+                            
+                            // FASE 1: Texto de fechar conhecido = score baixo (melhor)
+                            for (const ct of closeTexts) {
+                                if (text === ct) { score = 10; break; }
+                                if (text.includes(ct)) { score = 100; break; }
+                            }
+                            
+                            // Bonus: dentro de modal = muito melhor
+                            if (isModal) score -= 3000;
+                            
+                            // Bonus: dentro de modal-footer = ideal
+                            if (btn.closest('.modal-footer, .swal2-actions, .bootbox-body, .p-dialog-footer')) {
+                                score -= 2000;
+                            }
+                            
+                            // Bonus: classe btn-primary/btn-success = provavelmente o botao certo
+                            const cls = btn.className || '';
+                            if (cls.includes('btn-primary') || cls.includes('btn-success')) score -= 500;
+                            if (cls.includes('btn-warning') || cls.includes('btn-info')) score -= 300;
+                            if (cls.includes('swal2-confirm') || cls.includes('bootbox-accept')) score -= 1000;
+                            
+                            allCandidates.push({
+                                element: btn,
+                                score: score,
+                                text: rawText.substring(0, 40),
+                                tag: btn.tagName.toLowerCase(),
+                                inModal: isModal,
+                                rect: btn.getBoundingClientRect()
+                            });
+                        }
+                        
+                        // Se encontrou candidatos dentro de modal, nao precisa buscar no body
+                        if (isModal && allCandidates.length > 0) break;
+                    }
+                    
+                    if (allCandidates.length === 0) {
+                        return { found: false, candidates: 0 };
+                    }
+                    
+                    // Ordenar por score (menor = melhor)
+                    allCandidates.sort((a, b) => a.score - b.score);
+                    
+                    // Pegar o melhor candidato
+                    const best = allCandidates[0];
+                    
+                    // CLICK PURO via JS (sem mouse movement!)
+                    best.element.click();
+                    
+                    return {
+                        found: true,
+                        clicked: true,
+                        text: best.text,
+                        tag: best.tag,
+                        score: best.score,
+                        inModal: best.inModal,
+                        x: Math.round(best.rect.x + best.rect.width / 2),
+                        y: Math.round(best.rect.y + best.rect.height / 2),
+                        totalCandidates: allCandidates.length,
+                        top3: allCandidates.slice(0, 3).map(c => ({
+                            text: c.text, score: c.score, tag: c.tag, inModal: c.inModal
+                        }))
+                    };
                 }
             """)
             
             if result and result.get("found"):
-                x, y = result["x"], result["y"]
                 logger.info(
-                    f"  JS popup: encontrou botao '{result['text']}' "
-                    f"tag={result['tag']} em ({x},{y}) "
-                    f"inModal={result.get('inModal', '?')}"
+                    f"  >>> JS popup: clicou '{result['text']}' "
+                    f"tag={result['tag']} score={result.get('score')} "
+                    f"inModal={result.get('inModal')} "
+                    f"({result.get('totalCandidates', 0)} candidatos)"
                 )
-                if self.anti:
-                    await self.anti.human_click(self.page, x, y)
-                else:
-                    await self.page.mouse.click(x, y)
-                logger.info(f"  Popup fechado via JS: '{result['text']}'")
+                if result.get("top3"):
+                    for i, c in enumerate(result["top3"]):
+                        logger.debug(
+                            f"      Top {i+1}: '{c['text']}' score={c['score']} "
+                            f"tag={c['tag']} inModal={c['inModal']}"
+                        )
                 return True
             else:
-                logger.info("  JS popup: nenhum botao de fechar encontrado")
+                logger.info(f"  JS popup: nenhum botao encontrado ({result.get('candidates', 0)} candidatos)")
                 return False
                 
         except Exception as e:
             logger.warning(f"  JS popup busca falhou: {e}")
             return False
 
+    async def _try_close_popup_x_button(self) -> bool:
+        """v6.0: Busca especificamente botoes X/close/× via JS.
+        
+        Muitos modais tem um botao X no canto superior direito
+        que pode nao ter texto 'Fechar' mas sim apenas '×' ou ser
+        um <button class="close">.
+        """
+        try:
+            result = await self.page.evaluate("""
+                () => {
+                    // Caracteres que representam "fechar" (X)
+                    const closeChars = ['×', '✕', '✖', '╳', 'x', 'X', '✗', '🗙'];
+                    
+                    // Seletores de botao close
+                    const closeSelectors = [
+                        '.modal.show button.close',
+                        '.modal.show .close',
+                        '.modal[style*="display: block"] button.close',
+                        '.modal[style*="display: block"] .close',
+                        '[role="dialog"] button.close',
+                        '[role="dialog"] .close',
+                        'button[data-dismiss="modal"]',
+                        'button[data-bs-dismiss="modal"]',
+                        '[aria-label="Close"]',
+                        '[aria-label="close"]',
+                        '[aria-label="Fechar"]',
+                        '.swal2-close',
+                        '.bootbox-close-button',
+                        '.ui-dialog-titlebar-close',
+                        '.p-dialog-header-close',
+                    ];
+                    
+                    // ESTRATEGIA A: Seletores diretos
+                    for (const sel of closeSelectors) {
+                        const els = document.querySelectorAll(sel);
+                        for (const el of els) {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                const style = window.getComputedStyle(el);
+                                if (style.display !== 'none' && style.visibility !== 'hidden') {
+                                    el.click();
+                                    return { found: true, method: 'selector', selector: sel };
+                                }
+                            }
+                        }
+                    }
+                    
+                    // ESTRATEGIA B: Buscar botoes cujo texto e apenas um caractere de fechar
+                    const allButtons = document.querySelectorAll('button, span[role="button"], a.close, .close');
+                    for (const btn of allButtons) {
+                        const text = (btn.textContent || '').trim();
+                        if (text.length <= 2 && closeChars.some(c => text.includes(c))) {
+                            const rect = btn.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                // Verificar se esta dentro de um modal ou dialog
+                                const inModal = !!btn.closest('.modal, [role="dialog"], .swal2-container, .bootbox, .ui-dialog, .p-dialog');
+                                if (inModal) {
+                                    btn.click();
+                                    return { found: true, method: 'close_char', text: text };
+                                }
+                            }
+                        }
+                    }
+                    
+                    return { found: false };
+                }
+            """)
+            
+            if result and result.get("found"):
+                method = result.get("method", "?")
+                detail = result.get("selector") or result.get("text", "")
+                logger.info(f"  >>> Popup fechado via X button: method={method} detail='{detail}'")
+                return True
+            else:
+                logger.info("  X button: nenhum botao X/close encontrado")
+                return False
+                
+        except Exception as e:
+            logger.warning(f"  X button busca falhou: {e}")
+            return False
+
+    async def _try_close_popup_backdrop(self) -> bool:
+        """v6.0: Tenta fechar popup clicando no backdrop (.modal-backdrop).
+        
+        Muitos modais Bootstrap fecham quando se clica no overlay escuro.
+        Tambem tenta clicar em areas fora do modal-content.
+        """
+        try:
+            # Estrategia A: Clicar no .modal-backdrop
+            backdrop_selectors = [
+                ".modal-backdrop.show",
+                ".modal-backdrop.in",
+                ".modal-backdrop",
+                ".cdk-overlay-backdrop",
+                ".swal2-container",
+            ]
+            for sel in backdrop_selectors:
+                try:
+                    el = await self.page.query_selector(sel)
+                    if el and await el.is_visible():
+                        # Clicar no centro do backdrop
+                        box = await el.bounding_box()
+                        if box:
+                            await self.page.mouse.click(
+                                box["x"] + box["width"] / 2,
+                                box["y"] + 20  # Perto do topo (fora do modal)
+                            )
+                            await asyncio.sleep(0.5)
+                            still_open = await self._detect_popup()
+                            if not still_open:
+                                logger.info(f"  >>> Popup fechado via backdrop: {sel}")
+                                return True
+                except Exception:
+                    continue
+            
+            # Estrategia B: Clicar no .modal diretamente (area fora do .modal-dialog)
+            modal_selectors = [
+                ".modal.show", 
+                ".modal[style*='display: block']",
+            ]
+            for sel in modal_selectors:
+                try:
+                    el = await self.page.query_selector(sel)
+                    if el and await el.is_visible():
+                        box = await el.bounding_box()
+                        if box:
+                            # Clicar no canto superior esquerdo do modal (fora do dialog)
+                            await self.page.mouse.click(
+                                box["x"] + 15,
+                                box["y"] + 15
+                            )
+                            await asyncio.sleep(0.5)
+                            still_open = await self._detect_popup()
+                            if not still_open:
+                                logger.info(f"  >>> Popup fechado via click no modal: {sel}")
+                                return True
+                except Exception:
+                    continue
+            
+            return False
+            
+        except Exception as e:
+            logger.warning(f"  Backdrop click falhou: {e}")
+            return False
+
     async def _try_close_popup_intelligent(self) -> bool:
-        """Usa Vision + Rules para fechar popup desconhecido"""
+        """v6.0: Usa Vision + Rules para fechar popup desconhecido.
+        
+        CORRIGIDO: Usa self.rules (instancia passada no construtor) 
+        em vez de relative import que falhava com 
+        'attempted relative import beyond top-level package'.
+        
+        Importa RuleAction via sys.modules para evitar import relativo.
+        """
         try:
             screenshot_bytes = await self.page.screenshot()
             self.vision_calls += 1
@@ -2422,7 +2761,7 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 context="popup no portal BMG",
             )
             
-            # Avaliar com motor de regras
+            # Avaliar com motor de regras (self.rules ja tem a instancia)
             evaluation = self.rules.evaluate_vision_result(interpretation)
             
             logger.info(
@@ -2430,24 +2769,39 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 f"-> {evaluation.action.name}"
             )
             
-            # Executar acao do motor de regras
-            from ..rules.rule_engine import RuleAction
+            # Obter RuleAction do mesmo modulo do rules engine
+            # Usa o tipo do action diretamente (sem import relativo)
+            action_name = evaluation.action.name
             
-            if evaluation.action in (RuleAction.CLICK_FECHAR, RuleAction.DISMISS_POPUP):
-                return await self._try_close_popup_selectors()
-            elif evaluation.action == RuleAction.CLICK_CONFIRMAR:
+            if action_name in ("CLICK_FECHAR", "DISMISS_POPUP"):
+                # Tentar seletores primeiro, depois JS
+                closed = await self._try_close_popup_selectors()
+                if not closed:
+                    closed = await self._try_close_popup_js()
+                return closed
+            elif action_name == "CLICK_CONFIRMAR":
                 return await self._safe_click_text("Confirmar")
-            elif evaluation.action == RuleAction.CLICK_OUTSIDE:
-                await self.page.click("body", position={"x": 10, "y": 10})
+            elif action_name == "CLICK_OUTSIDE":
+                # v6.0: usar backdrop em vez de (10,10)
+                closed = await self._try_close_popup_backdrop()
+                if not closed:
+                    # Fallback: Escape
+                    await self.page.keyboard.press("Escape")
+                    await asyncio.sleep(0.5)
                 return True
-            elif evaluation.action == RuleAction.CLICK_PULAR:
+            elif action_name == "CLICK_PULAR":
                 return await self._safe_click_text("Pular")
-            elif evaluation.action in (RuleAction.SEND_TO_REVIEW, RuleAction.TAKE_SCREENSHOT):
+            elif action_name in ("SEND_TO_REVIEW", "TAKE_SCREENSHOT"):
                 await self._take_screenshot("unknown_popup")
                 logger.warning("  Popup nao reconhecido - screenshot salvo")
-                # Tentar fechar mesmo assim
-                return await self._try_close_popup_selectors()
-            elif evaluation.action == RuleAction.STOP_AND_LOG:
+                # Tentar fechar mesmo assim com todas as estrategias
+                closed = await self._try_close_popup_selectors()
+                if not closed:
+                    closed = await self._try_close_popup_js()
+                if not closed:
+                    closed = await self._try_close_popup_x_button()
+                return closed
+            elif action_name == "STOP_AND_LOG":
                 await self._take_screenshot("critical_popup")
                 logger.critical("  Popup CRITICO detectado!")
                 return False
@@ -2884,7 +3238,7 @@ Retorne JSON:
 
                 # Escrever no Excel
                 if result.success and result.produtos:
-                    from .excel_manager import ClientData
+                    from modules.excel_manager import ClientData
                     
                     produtos_dict = {}
                     for p in result.produtos:
