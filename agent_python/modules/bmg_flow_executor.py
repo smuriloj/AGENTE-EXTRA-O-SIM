@@ -1016,6 +1016,191 @@ IMPORTANTE:
             logger.warning(f"  JS busca '{search_text}' falhou: {e}")
             return False
 
+    async def _js_click_subbalde(self, target_text: str) -> bool:
+        """(v5.8) Clica no sub-balde usando JavaScript PURO — sem mover mouse.
+        
+        CRITICO: O menu de sub-baldes do portal BMG eh sensivel a HOVER.
+        Se o mouse se move fisicamente (Bezier curve) ate o elemento, ele
+        passa por cima de OUTROS itens do menu, ativando hover neles e
+        MUDANDO a selecao antes de chegar no alvo.
+        
+        SOLUCAO: JavaScript el.click() dispara o evento de click diretamente
+        no elemento DOM sem nenhum movimento de mouse. Zero hover, zero
+        interferencia com outros itens do menu.
+        
+        Busca: <a> com texto exato (normalizado sem acentos) e y > 100
+        """
+        try:
+            result = await self.page.evaluate("""
+                (targetText) => {
+                    const normalize = (s) => s.normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .toLowerCase().trim();
+                    const target = normalize(targetText);
+                    
+                    // Buscar todos os <a> visiveis
+                    const links = document.querySelectorAll('a');
+                    const candidates = [];
+                    
+                    for (const a of links) {
+                        const rawText = (a.textContent || '').trim();
+                        const normText = normalize(rawText);
+                        
+                        // Deve conter o texto alvo
+                        if (!normText.includes(target)) continue;
+                        
+                        // Deve ser visivel
+                        if (a.offsetWidth <= 0 || a.offsetHeight <= 0) continue;
+                        
+                        const rect = a.getBoundingClientRect();
+                        if (rect.y <= 100 || rect.y >= window.innerHeight) continue;
+                        if (rect.width < 5 || rect.height < 5) continue;
+                        
+                        // Score: preferir texto mais curto (mais especifico)
+                        // Exact match = prioridade maxima
+                        let score = rawText.length;
+                        if (normText === target) score -= 10000;
+                        
+                        candidates.push({
+                            element: a,
+                            text: rawText.substring(0, 60),
+                            score: score,
+                            x: Math.round(rect.x + rect.width / 2),
+                            y: Math.round(rect.y + rect.height / 2),
+                            w: Math.round(rect.width),
+                            h: Math.round(rect.height),
+                            exact: normText === target,
+                        });
+                    }
+                    
+                    if (candidates.length === 0) {
+                        return { found: false, total: 0 };
+                    }
+                    
+                    // Ordenar por score (menor = melhor)
+                    candidates.sort((a, b) => a.score - b.score);
+                    
+                    const best = candidates[0];
+                    
+                    // *** CLICK JAVASCRIPT DIRETO — SEM MOVER MOUSE ***
+                    best.element.click();
+                    
+                    return {
+                        found: true,
+                        total: candidates.length,
+                        clicked: {
+                            text: best.text,
+                            x: best.x,
+                            y: best.y,
+                            exact: best.exact,
+                            score: best.score,
+                        },
+                        others: candidates.slice(1, 4).map(c => ({
+                            text: c.text, x: c.x, y: c.y, score: c.score
+                        }))
+                    };
+                }
+            """, target_text)
+            
+            if result and result.get("found"):
+                clicked = result["clicked"]
+                logger.info(
+                    f"  [JS-CLICK] '{target_text}' clicado via JS direto! "
+                    f"text='{clicked['text']}' em ({clicked['x']},{clicked['y']}) "
+                    f"exact={clicked['exact']} (total: {result['total']} candidatos)"
+                )
+                # Log outros candidatos para diagnostico
+                for i, other in enumerate(result.get("others", []), 2):
+                    logger.info(
+                        f"    candidato #{i}: '{other['text']}' ({other['x']},{other['y']}) score={other['score']}"
+                    )
+                return True
+            else:
+                logger.info(f"  [JS-CLICK] Nao encontrou '{target_text}' em <a> visiveis")
+                return False
+                
+        except Exception as e:
+            logger.warning(f"  [JS-CLICK] Erro: {e}")
+            return False
+
+    async def _playwright_dispatch_click_subbalde(self, target_text: str) -> bool:
+        """(v5.8) Fallback: Usa Playwright dispatchEvent para clicar sem hover.
+        
+        Similar a _js_click_subbalde mas usa Playwright evaluate + dispatchEvent
+        que gera um MouseEvent sintetico sem mover o cursor real.
+        """
+        try:
+            result = await self.page.evaluate("""
+                (targetText) => {
+                    const normalize = (s) => s.normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .toLowerCase().trim();
+                    const target = normalize(targetText);
+                    
+                    const links = document.querySelectorAll('a, td, span');
+                    let bestEl = null;
+                    let bestScore = 999999;
+                    let bestInfo = {};
+                    
+                    for (const el of links) {
+                        const rawText = (el.textContent || '').trim();
+                        const normText = normalize(rawText);
+                        if (!normText.includes(target)) continue;
+                        if (el.offsetWidth <= 0 || el.offsetHeight <= 0) continue;
+                        
+                        const rect = el.getBoundingClientRect();
+                        if (rect.y <= 100 || rect.y >= window.innerHeight) continue;
+                        
+                        let score = rawText.length;
+                        if (normText === target) score -= 10000;
+                        if (el.tagName.toLowerCase() === 'a') score -= 500;
+                        
+                        if (score < bestScore) {
+                            bestScore = score;
+                            bestEl = el;
+                            bestInfo = {
+                                text: rawText.substring(0, 60),
+                                tag: el.tagName.toLowerCase(),
+                                x: Math.round(rect.x + rect.width / 2),
+                                y: Math.round(rect.y + rect.height / 2),
+                            };
+                        }
+                    }
+                    
+                    if (!bestEl) return { found: false };
+                    
+                    // Dispatch MouseEvent sintetico (sem mover cursor)
+                    const clickEvent = new MouseEvent('click', {
+                        bubbles: true, cancelable: true,
+                        view: window,
+                        clientX: bestInfo.x, clientY: bestInfo.y
+                    });
+                    bestEl.dispatchEvent(clickEvent);
+                    
+                    return {
+                        found: true,
+                        text: bestInfo.text,
+                        tag: bestInfo.tag,
+                        x: bestInfo.x,
+                        y: bestInfo.y,
+                    };
+                }
+            """, target_text)
+            
+            if result and result.get("found"):
+                logger.info(
+                    f"  [DISPATCH] '{target_text}' clicado via dispatchEvent! "
+                    f"tag={result['tag']} text='{result['text']}' ({result['x']},{result['y']})"
+                )
+                return True
+            else:
+                logger.info(f"  [DISPATCH] Nao encontrou '{target_text}'")
+                return False
+                
+        except Exception as e:
+            logger.warning(f"  [DISPATCH] Erro: {e}")
+            return False
+
     async def _diagnose_page_elements(self) -> None:
         """Loga todos os textos clicaveis visiveis na pagina para diagnostico."""
         try:
@@ -1269,95 +1454,35 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             await self._take_screenshot("balde_after_expand")
 
             # 3.4 Clicar no sub-balde
+            # =====================================================
+            # CRITICO (v5.8): O menu de sub-baldes eh HOVER-BASED!
+            # Mover o mouse (Bezier) ate o <a> faz hover em OUTROS
+            # itens no caminho (ex: "Antecipacao de Beneficio"), o
+            # que muda a selecao e causa falha.
+            #
+            # SOLUCAO: Usar SOMENTE JavaScript el.click() que nao
+            # move o mouse fisicamente. ZERO hover, zero interferencia.
+            # =====================================================
             logger.info(f"Clicando no sub-balde: '{nivel_2}'")
             await self._human_delay(300, 600)
             
             sub_clicked = False
             
-            # ESTRATEGIA 0 (v5.7): Playwright DIRETO com seletor preciso
-            # Os sub-baldes sao <a> dentro da area expandida. Usar Playwright
-            # direto evita o sistema de scoring JS por completo.
-            # Diagnostico confirmou: [a] (402,316) 326x39 | CNC Novo
-            logger.info(f"  [EST.0] Playwright direto para sub-balde '{nivel_2}'...")
-            sub_nivel2_variants = [nivel_2]
-            # Gerar variantes com acentos comuns
-            accent_map_sub = {
-                "Credito": "Crédito", "credito": "crédito",
-                "Antecipacao": "Antecipação", "antecipacao": "antecipação",
-                "Refinanciamento": "Refinanciamento",
-            }
-            for sem, com in accent_map_sub.items():
-                if sem in nivel_2 and com not in nivel_2:
-                    sub_nivel2_variants.append(nivel_2.replace(sem, com))
-            nivel_2_norm = unicodedata.normalize('NFD', nivel_2)
-            nivel_2_no_accent = ''.join(
-                c for c in nivel_2_norm if unicodedata.category(c) != 'Mn'
-            )
-            if nivel_2_no_accent != nivel_2 and nivel_2_no_accent not in sub_nivel2_variants:
-                sub_nivel2_variants.append(nivel_2_no_accent)
+            # ESTRATEGIA 0 (v5.8): JavaScript PURO — click() sem mover mouse
+            # O menu de sub-baldes eh sensivel a hover. Mover o mouse fisicamente
+            # causa hover em itens intermediarios e deseleciona o item correto.
+            # Solucao: JavaScript el.click() dispara o evento sem mouse movement.
+            logger.info(f"  [EST.0] JS click direto (sem mouse) para '{nivel_2}'...")
+            sub_clicked = await self._js_click_subbalde(nivel_2)
             
-            for variant in sub_nivel2_variants:
-                if sub_clicked:
-                    break
-                # Usar seletor que busca <a> com texto EXATO (nao substring)
-                # Playwright :has-text() eh substring, entao tentar :text() primeiro (exato)
-                for sel_tpl in [
-                    "a:text('{}')",              # Texto exato Playwright
-                    "a:has-text('{}')",           # Texto parcial Playwright
-                ]:
-                    sel = sel_tpl.format(variant)
-                    try:
-                        elements = await self.page.query_selector_all(sel)
-                        for element in elements:
-                            if element and await element.is_visible():
-                                # Verificar que o texto do <a> eh proximo do target
-                                el_text = (await element.inner_text()).strip()
-                                if len(el_text) < 100:  # Evitar divs pai com texto longo
-                                    box = await element.bounding_box()
-                                    if box and box['y'] > 100:  # Abaixo do nav
-                                        logger.info(
-                                            f"  [EST.0] Encontrou sub-balde via: {sel} "
-                                            f"text='{el_text}' em ({int(box['x'] + box['width']/2)},{int(box['y'] + box['height']/2)})"
-                                        )
-                                        if self.anti:
-                                            await self.anti.human_click_element(self.page, sel)
-                                        else:
-                                            await element.click()
-                                        sub_clicked = True
-                                        break
-                    except Exception as e:
-                        logger.debug(f"  [EST.0] {sel}: {e}")
-                        continue
+            # ESTRATEGIA 1 (fallback): Playwright dispatchEvent (tambem sem mouse)
+            if not sub_clicked:
+                logger.info(f"  [EST.1] Playwright dispatchEvent para '{nivel_2}'...")
+                sub_clicked = await self._playwright_dispatch_click_subbalde(nivel_2)
             
-            # ESTRATEGIA 1: JS com normalizacao, prefer <a> (com override v5.7)
+            # ESTRATEGIA 2 (fallback): Vision AI como ultimo recurso
             if not sub_clicked:
-                logger.info(f"  [EST.1] JS scoring com prefer_tag='a'...")
-                sub_clicked = await self._click_element_by_text_js(
-                    nivel_2, area="below_nav", prefer_tag="a"
-                )
-            
-            # ESTRATEGIA 2: JS sem filtro, prefer <a>
-            if not sub_clicked:
-                logger.info(f"  [EST.2] JS scoring area=all...")
-                sub_clicked = await self._click_element_by_text_js(
-                    nivel_2, area="all", prefer_tag="a"
-                )
-            
-            # ESTRATEGIA 3: Seletores Playwright genericos
-            if not sub_clicked:
-                logger.info(f"  [EST.3] safe_click_text...")
-                sub_clicked = await self._safe_click_text(nivel_2)
-            
-            # ESTRATEGIA 4: Scroll e tentar novamente
-            if not sub_clicked:
-                logger.info("  [EST.4] Scroll + retry...")
-                await self.page.evaluate("window.scrollBy(0, 200)")
-                await asyncio.sleep(1)
-                sub_clicked = await self._click_element_by_text_js(nivel_2, area="all", prefer_tag="a")
-
-            # ESTRATEGIA 5: Vision API
-            if not sub_clicked:
-                logger.info(f"  [EST.5] Vision AI para '{nivel_2}'...")
+                logger.info(f"  [EST.2] Vision AI para '{nivel_2}'...")
                 sub_clicked = await self._vision_find_and_click_balde(nivel_2)
 
             if not sub_clicked:
@@ -1370,53 +1495,33 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             await asyncio.sleep(3)
             await self._take_screenshot("balde_selected")
             
-            # 3.6 (v5.7) VERIFICAR se cliente realmente carregou
-            # Se o sub-balde errado foi clicado (ex: div pai), nenhum cliente carrega
-            # Sintomas: campo CPF vazio, Simular desabilitado, sem dados de cliente
+            # 3.6 (v5.8) VERIFICAR se cliente realmente carregou
             client_loaded = await self._verify_client_loaded()
             if not client_loaded:
                 logger.warning(f"  ALERTA: Sub-balde clicado mas NENHUM CLIENTE carregou!")
-                logger.info(f"  Tentando clicar sub-balde novamente com estrategia alternativa...")
                 await self._take_screenshot("subbalde_no_client")
                 
-                # Re-tentar: clicar no nivel 1 para colapsar/expandir e tentar nivel 2 de novo
-                retry_success = False
-                for retry in range(2):
-                    logger.info(f"  Retry {retry + 1}/2: Re-expandindo balde e clicando sub-balde...")
-                    # Colapsar balde nivel 1
-                    await self._click_element_by_text_js(nivel_1, area="below_nav", prefer_tag="a")
-                    await asyncio.sleep(1)
-                    # Expandir balde nivel 1 novamente
-                    await self._click_element_by_text_js(nivel_1, area="below_nav", prefer_tag="a")
-                    await asyncio.sleep(2)
-                    
-                    # Tentar clicar sub-balde com Playwright direto
-                    for sel in [
-                        f"a:text('{nivel_2}')",
-                        f"a:has-text('{nivel_2}')",
-                    ]:
-                        try:
-                            elements = await self.page.query_selector_all(sel)
-                            for el in elements:
-                                if el and await el.is_visible():
-                                    el_text = (await el.inner_text()).strip()
-                                    if len(el_text) < 100:
-                                        box = await el.bounding_box()
-                                        if box and box['y'] > 100:
-                                            logger.info(f"    Retry: clicando {sel} text='{el_text}'")
-                                            await el.click()
-                                            await asyncio.sleep(3)
-                                            if await self._verify_client_loaded():
-                                                retry_success = True
-                                                break
-                        except Exception:
-                            continue
-                        if retry_success:
-                            break
-                    if retry_success:
-                        break
+                # Retry: esperar mais (portal pode ser lento) e re-verificar
+                logger.info(f"  Esperando mais 5s para portal carregar...")
+                await asyncio.sleep(5)
+                client_loaded = await self._verify_client_loaded()
                 
-                if not retry_success:
+                if not client_loaded:
+                    # Retry 2: colapsar/expandir balde via JS puro e re-clicar
+                    logger.info(f"  Retry: Re-expandindo balde via JS e clicando sub-balde...")
+                    # Usar JS puro para colapsar nivel 1 (sem mouse)
+                    await self._js_click_subbalde(nivel_1)
+                    await asyncio.sleep(1.5)
+                    # Expandir novamente
+                    await self._js_click_subbalde(nivel_1)
+                    await asyncio.sleep(2)
+                    # Clicar sub-balde de novo
+                    retry_clicked = await self._js_click_subbalde(nivel_2)
+                    if retry_clicked:
+                        await asyncio.sleep(4)
+                        client_loaded = await self._verify_client_loaded()
+                
+                if not client_loaded:
                     logger.error(f"  FALHA: Nao conseguiu carregar cliente apos retries")
                     await self._take_screenshot("subbalde_retry_failed")
                     return False

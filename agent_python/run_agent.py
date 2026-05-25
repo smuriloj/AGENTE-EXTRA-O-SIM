@@ -132,7 +132,7 @@ def print_banner():
  ║                                                              ║
  ║          EXTRATOR CNC - Agente de Ativacao de Leads          ║
  ║          Portal BMG (portalfranqueado.help.com.br)           ║
- ║          v5.7 - Fix sub-balde + cliente detection             ║
+ ║          v5.8 - JS click direto (sem hover) + otimizacao      ║
  ║                                                              ║
  ╚══════════════════════════════════════════════════════════════╝
 """
