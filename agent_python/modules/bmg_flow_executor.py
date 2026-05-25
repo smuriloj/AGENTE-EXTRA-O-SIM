@@ -934,10 +934,25 @@ IMPORTANTE:
                         
                         // Score: preferir texto exato (= target) e tag especifico
                         let score = rawText.length;  // Menor texto = melhor (mais especifico)
-                        if (normText === target) score -= 1000;  // Texto exato: prioridade maxima
-                        if (preferTag && el.tagName.toLowerCase() === preferTag) score -= 500;
+                        const isExactMatch = (normText === target);
+                        const isPreferredTag = (preferTag && el.tagName.toLowerCase() === preferTag);
+                        const inNav = !!el.closest('nav, header, .navbar, [class*="menu"]');
+                        
+                        if (isExactMatch) score -= 1000;  // Texto exato: prioridade maxima
+                        if (isPreferredTag) score -= 500;
+                        
+                        // OVERRIDE CRITICO (v5.7): texto exato + tag preferida = SEMPRE vence
+                        // Resolve bug sub-balde: <a>CNC Novo</a> dentro de container
+                        // com classe menu/nav era penalizada e perdia para <div> pai
+                        if (isExactMatch && isPreferredTag) {
+                            score -= 10000;  // Bonus esmagador: ignora qualquer penalidade
+                        }
+                        
                         // Penalizar elementos do nav/header
-                        if (el.closest('nav, header, .navbar, [class*="menu"]')) score += 2000;
+                        // MAS so se NAO for exact match com preferred tag
+                        if (inNav && !(isExactMatch && isPreferredTag)) {
+                            score += 2000;
+                        }
                         
                         matches.push({
                             x: Math.round(rect.x + rect.width / 2),
@@ -948,7 +963,9 @@ IMPORTANTE:
                             score: score,
                             w: Math.round(rect.width),
                             h: Math.round(rect.height),
-                            inNav: !!el.closest('nav, header, .navbar, [class*="menu"]'),
+                            inNav: inNav,
+                            exactMatch: isExactMatch,
+                            preferredTag: isPreferredTag,
                         });
                     }
                     
@@ -975,12 +992,14 @@ IMPORTANTE:
                     f"  JS encontrou '{search_text}': {js_result['total']} matches. "
                     f"BEST: tag={best['tag']} text='{best['text']}' "
                     f"em ({best['x']},{best['y']}) score={best['score']} "
+                    f"exact={best.get('exactMatch', '?')} prefTag={best.get('preferredTag', '?')} "
                     f"inNav={best.get('inNav', '?')}"
                 )
                 for i, m in enumerate(all_matches[1:5], 2):
                     logger.info(
                         f"    match #{i}: tag={m['tag']} text='{m['text']}' "
-                        f"({m['x']},{m['y']}) score={m['score']} inNav={m.get('inNav', '?')}"
+                        f"({m['x']},{m['y']}) score={m['score']} "
+                        f"exact={m.get('exactMatch', '?')} inNav={m.get('inNav', '?')}"
                     )
                 
                 x, y = best["x"], best["y"]
@@ -1255,33 +1274,90 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             sub_clicked = False
             
-            # ESTRATEGIA 1: JS com normalizacao, prefer <a> (confirmado pelo diagnostico)
-            # Logs v5.4: [a] (402,316) 326x39 | CNC Novo  ← ESTE eh o correto
-            # O DIV pai contem texto longo e score errado
-            sub_clicked = await self._click_element_by_text_js(
-                nivel_2, area="below_nav", prefer_tag="a"
+            # ESTRATEGIA 0 (v5.7): Playwright DIRETO com seletor preciso
+            # Os sub-baldes sao <a> dentro da area expandida. Usar Playwright
+            # direto evita o sistema de scoring JS por completo.
+            # Diagnostico confirmou: [a] (402,316) 326x39 | CNC Novo
+            logger.info(f"  [EST.0] Playwright direto para sub-balde '{nivel_2}'...")
+            sub_nivel2_variants = [nivel_2]
+            # Gerar variantes com acentos comuns
+            accent_map_sub = {
+                "Credito": "Crédito", "credito": "crédito",
+                "Antecipacao": "Antecipação", "antecipacao": "antecipação",
+                "Refinanciamento": "Refinanciamento",
+            }
+            for sem, com in accent_map_sub.items():
+                if sem in nivel_2 and com not in nivel_2:
+                    sub_nivel2_variants.append(nivel_2.replace(sem, com))
+            nivel_2_norm = unicodedata.normalize('NFD', nivel_2)
+            nivel_2_no_accent = ''.join(
+                c for c in nivel_2_norm if unicodedata.category(c) != 'Mn'
             )
+            if nivel_2_no_accent != nivel_2 and nivel_2_no_accent not in sub_nivel2_variants:
+                sub_nivel2_variants.append(nivel_2_no_accent)
+            
+            for variant in sub_nivel2_variants:
+                if sub_clicked:
+                    break
+                # Usar seletor que busca <a> com texto EXATO (nao substring)
+                # Playwright :has-text() eh substring, entao tentar :text() primeiro (exato)
+                for sel_tpl in [
+                    "a:text('{}')",              # Texto exato Playwright
+                    "a:has-text('{}')",           # Texto parcial Playwright
+                ]:
+                    sel = sel_tpl.format(variant)
+                    try:
+                        elements = await self.page.query_selector_all(sel)
+                        for element in elements:
+                            if element and await element.is_visible():
+                                # Verificar que o texto do <a> eh proximo do target
+                                el_text = (await element.inner_text()).strip()
+                                if len(el_text) < 100:  # Evitar divs pai com texto longo
+                                    box = await element.bounding_box()
+                                    if box and box['y'] > 100:  # Abaixo do nav
+                                        logger.info(
+                                            f"  [EST.0] Encontrou sub-balde via: {sel} "
+                                            f"text='{el_text}' em ({int(box['x'] + box['width']/2)},{int(box['y'] + box['height']/2)})"
+                                        )
+                                        if self.anti:
+                                            await self.anti.human_click_element(self.page, sel)
+                                        else:
+                                            await element.click()
+                                        sub_clicked = True
+                                        break
+                    except Exception as e:
+                        logger.debug(f"  [EST.0] {sel}: {e}")
+                        continue
+            
+            # ESTRATEGIA 1: JS com normalizacao, prefer <a> (com override v5.7)
+            if not sub_clicked:
+                logger.info(f"  [EST.1] JS scoring com prefer_tag='a'...")
+                sub_clicked = await self._click_element_by_text_js(
+                    nivel_2, area="below_nav", prefer_tag="a"
+                )
             
             # ESTRATEGIA 2: JS sem filtro, prefer <a>
             if not sub_clicked:
+                logger.info(f"  [EST.2] JS scoring area=all...")
                 sub_clicked = await self._click_element_by_text_js(
                     nivel_2, area="all", prefer_tag="a"
                 )
             
-            # ESTRATEGIA 3: Seletores Playwright
+            # ESTRATEGIA 3: Seletores Playwright genericos
             if not sub_clicked:
+                logger.info(f"  [EST.3] safe_click_text...")
                 sub_clicked = await self._safe_click_text(nivel_2)
             
             # ESTRATEGIA 4: Scroll e tentar novamente
             if not sub_clicked:
-                logger.info("  Tentando scroll na pagina...")
+                logger.info("  [EST.4] Scroll + retry...")
                 await self.page.evaluate("window.scrollBy(0, 200)")
                 await asyncio.sleep(1)
-                sub_clicked = await self._click_element_by_text_js(nivel_2, area="all")
+                sub_clicked = await self._click_element_by_text_js(nivel_2, area="all", prefer_tag="a")
 
             # ESTRATEGIA 5: Vision API
             if not sub_clicked:
-                logger.info(f"  Usando Vision para encontrar '{nivel_2}'...")
+                logger.info(f"  [EST.5] Vision AI para '{nivel_2}'...")
                 sub_clicked = await self._vision_find_and_click_balde(nivel_2)
 
             if not sub_clicked:
@@ -1289,10 +1365,63 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 await self._take_screenshot("subbalde_failed")
                 return False
 
-            # 3.4 Esperar cliente carregar
+            # 3.5 Esperar cliente carregar e VERIFICAR que carregou
             logger.info(f"  >>> Sub-balde '{nivel_2}' clicado! Esperando cliente carregar...")
             await asyncio.sleep(3)
             await self._take_screenshot("balde_selected")
+            
+            # 3.6 (v5.7) VERIFICAR se cliente realmente carregou
+            # Se o sub-balde errado foi clicado (ex: div pai), nenhum cliente carrega
+            # Sintomas: campo CPF vazio, Simular desabilitado, sem dados de cliente
+            client_loaded = await self._verify_client_loaded()
+            if not client_loaded:
+                logger.warning(f"  ALERTA: Sub-balde clicado mas NENHUM CLIENTE carregou!")
+                logger.info(f"  Tentando clicar sub-balde novamente com estrategia alternativa...")
+                await self._take_screenshot("subbalde_no_client")
+                
+                # Re-tentar: clicar no nivel 1 para colapsar/expandir e tentar nivel 2 de novo
+                retry_success = False
+                for retry in range(2):
+                    logger.info(f"  Retry {retry + 1}/2: Re-expandindo balde e clicando sub-balde...")
+                    # Colapsar balde nivel 1
+                    await self._click_element_by_text_js(nivel_1, area="below_nav", prefer_tag="a")
+                    await asyncio.sleep(1)
+                    # Expandir balde nivel 1 novamente
+                    await self._click_element_by_text_js(nivel_1, area="below_nav", prefer_tag="a")
+                    await asyncio.sleep(2)
+                    
+                    # Tentar clicar sub-balde com Playwright direto
+                    for sel in [
+                        f"a:text('{nivel_2}')",
+                        f"a:has-text('{nivel_2}')",
+                    ]:
+                        try:
+                            elements = await self.page.query_selector_all(sel)
+                            for el in elements:
+                                if el and await el.is_visible():
+                                    el_text = (await el.inner_text()).strip()
+                                    if len(el_text) < 100:
+                                        box = await el.bounding_box()
+                                        if box and box['y'] > 100:
+                                            logger.info(f"    Retry: clicando {sel} text='{el_text}'")
+                                            await el.click()
+                                            await asyncio.sleep(3)
+                                            if await self._verify_client_loaded():
+                                                retry_success = True
+                                                break
+                        except Exception:
+                            continue
+                        if retry_success:
+                            break
+                    if retry_success:
+                        break
+                
+                if not retry_success:
+                    logger.error(f"  FALHA: Nao conseguiu carregar cliente apos retries")
+                    await self._take_screenshot("subbalde_retry_failed")
+                    return False
+                    
+                logger.info(f"  Retry bem-sucedido! Cliente carregado.")
             
             logger.info(f"Balde selecionado: {nivel_1} -> {nivel_2}")
             return True
@@ -1300,6 +1429,94 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
         except Exception as e:
             logger.error(f"Erro ao selecionar balde: {e}")
             await self._take_screenshot("balde_error")
+            return False
+
+    async def _verify_client_loaded(self) -> bool:
+        """(v5.7) Verifica se um cliente foi realmente carregado na tela.
+        
+        Apos clicar no sub-balde, o portal deve carregar os dados de um cliente.
+        Se nenhum cliente carregou (ex: clicou no div errado), os sinais sao:
+        - Campo CPF vazio
+        - Botao Simular DESABILITADO  
+        - Nenhum dado de cliente visivel
+        - Texto ainda mostra 'Escolha uma base'
+        
+        Returns:
+            True se cliente carregou, False se nao
+        """
+        try:
+            # Verificacao 1: Simular esta habilitado? (indicador mais confiavel)
+            simular_state = await self.page.evaluate("""
+                () => {
+                    const normalize = (s) => s.normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '').toLowerCase().trim();
+                    const elements = document.querySelectorAll('button, input[type="button"], input[type="submit"]');
+                    for (const el of elements) {
+                        const text = normalize(el.textContent || el.value || '');
+                        if (text === 'simular') {
+                            return {
+                                found: true,
+                                disabled: el.disabled || el.getAttribute('disabled') !== null,
+                                visible: el.offsetWidth > 0 && el.offsetHeight > 0
+                            };
+                        }
+                    }
+                    return { found: false };
+                }
+            """)
+            
+            if simular_state and simular_state.get("found"):
+                if simular_state.get("disabled"):
+                    logger.info("  [VERIFY] Simular encontrado mas DESABILITADO → cliente NAO carregou")
+                    return False
+                else:
+                    logger.info("  [VERIFY] Simular encontrado e HABILITADO → cliente carregou!")
+                    return True
+            
+            # Verificacao 2: Tem CPF visivel na pagina?
+            cpf_found = await self.page.evaluate("""
+                () => {
+                    // Buscar inputs com CPF
+                    const inputs = document.querySelectorAll('input[id*="cpf"], input[name*="cpf"]');
+                    for (const inp of inputs) {
+                        if (inp.value && inp.value.trim().length >= 11) {
+                            return { found: true, cpf: inp.value.trim() };
+                        }
+                    }
+                    // Buscar CPF no texto da pagina (formato XXX.XXX.XXX-XX)
+                    const bodyText = document.body.innerText || '';
+                    const cpfMatch = bodyText.match(/\\d{3}\\.\\d{3}\\.\\d{3}-\\d{2}/);
+                    if (cpfMatch) {
+                        return { found: true, cpf: cpfMatch[0] };
+                    }
+                    return { found: false };
+                }
+            """)
+            
+            if cpf_found and cpf_found.get("found"):
+                logger.info(f"  [VERIFY] CPF encontrado: {cpf_found.get('cpf', '?')} → cliente carregou!")
+                return True
+            
+            # Verificacao 3: Texto 'Escolha uma base' ainda visivel? (= nenhum cliente)
+            page_text = await self._get_page_text()
+            if "Escolha uma base" in page_text and "CPF" not in page_text:
+                logger.info("  [VERIFY] 'Escolha uma base' visivel sem CPF → cliente NAO carregou")
+                return False
+            
+            # Verificacao 4: Verificar se tem dados de cliente (nome, beneficio, etc)
+            has_client_data = any(kw in page_text for kw in [
+                "Nome:", "Benefício:", "Beneficio:", "Matrícula:", "Matricula:",
+                "Convênio:", "Convenio:", "Margem:", "Valor disponível",
+            ])
+            if has_client_data:
+                logger.info("  [VERIFY] Dados de cliente detectados → cliente carregou!")
+                return True
+            
+            logger.info("  [VERIFY] Nenhum indicador claro de cliente carregado")
+            return False
+            
+        except Exception as e:
+            logger.warning(f"  [VERIFY] Erro ao verificar cliente: {e}")
             return False
 
     # =========================================================================
@@ -1389,10 +1606,27 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
 
             if not simular_clicked:
                 logger.error("  FALHA ao clicar SIMULAR")
+                await self._take_screenshot("simular_failed")
+                
+                # (v5.7) DETECTAR se o problema eh "sem cliente carregado"
+                # Se Simular esta DESABILITADO, provavelmente nao tem cliente na tela
+                # Nesse caso, NAO tente Desistir (que tambem nao existe)
+                client_on_screen = await self._verify_client_loaded()
+                
+                if not client_on_screen:
+                    # Sem cliente = sub-balde provavelmente falhou
+                    logger.warning("  SIMULAR desabilitado e SEM CLIENTE na tela!")
+                    logger.warning("  Provavel falha na selecao do sub-balde — sinalizando para re-selecao")
+                    result.status = "no_client_loaded"
+                    result.error_message = "Nenhum cliente carregado - sub-balde pode ter falhado"
+                    self.clients_error += 1
+                    self.consecutive_errors += 1
+                    result.duration_seconds = (datetime.now() - start_time).total_seconds()
+                    return result
+                
+                # Se tem cliente mas Simular falhou, tentar Desistir normalmente
                 result.status = "error"
                 result.error_message = "Nao conseguiu clicar SIMULAR"
-                await self._take_screenshot("simular_failed")
-                # Tentar desistir e passar para proximo
                 await self._smart_desistir()
                 self.clients_error += 1
                 self.consecutive_errors += 1
@@ -2282,6 +2516,16 @@ Retorne JSON:
 
                 # Processar cliente
                 result = await self.process_current_client()
+                
+                # (v5.7) DETECTAR: sem cliente carregado = re-selecionar balde
+                if result.status == "no_client_loaded":
+                    logger.warning("  >>> SEM CLIENTE CARREGADO — re-selecionando balde...")
+                    await self._take_screenshot("no_client_reselectbalde")
+                    if not await self.select_balde(nivel_1, nivel_2):
+                        logger.error("  Re-selecao de balde falhou — encerrando!")
+                        break
+                    continue  # Volta pro loop sem contar como cliente processado
+                
                 results.append(result)
 
                 # Escrever no Excel
