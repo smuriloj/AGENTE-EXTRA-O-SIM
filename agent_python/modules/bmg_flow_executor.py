@@ -831,6 +831,7 @@ IMPORTANTE:
         - Fazer redirect para dnabmg.help.com.br
         - Carregar tela de atendimento com balde de clientes
         - Mostrar tela intermediaria de carregamento
+        - (v5.9) Mostrar popup de ACESSO SIMULTANEO
         
         Este metodo espera ate a pagina estabilizar no estado correto.
         """
@@ -850,6 +851,19 @@ IMPORTANTE:
                 except Exception:
                     pass
                 await asyncio.sleep(2)
+                
+                # (v5.9) VERIFICAR ACESSO SIMULTANEO apos portal carregar
+                concurrent = await self._detect_concurrent_access()
+                if concurrent:
+                    # Acesso simultaneo detectado — tratar e re-login
+                    handled = await self._handle_concurrent_access()
+                    if handled:
+                        logger.info("  Portal pronto apos resolver acesso simultaneo!")
+                        return True
+                    else:
+                        logger.error("  Falha ao resolver acesso simultaneo")
+                        return False
+                
                 logger.info("  Portal pronto!")
                 return True
             
@@ -857,6 +871,12 @@ IMPORTANTE:
             try:
                 page_text = await self.page.inner_text("body")
                 page_lower = page_text.lower()
+                
+                # (v5.9) Detectar acesso simultaneo MESMO antes do portal carregar
+                if "acesso simultâneo" in page_lower or "acesso simultaneo" in page_lower:
+                    logger.warning(f"  [{attempt+1}s] ACESSO SIMULTANEO detectado!")
+                    handled = await self._handle_concurrent_access()
+                    return handled
                 
                 # Detectar tela de atendimento/dashboard
                 if any(x in page_lower for x in [
@@ -877,6 +897,147 @@ IMPORTANTE:
         logger.warning(f"Portal nao carregou em {timeout_s}s")
         await self._take_screenshot("portal_not_ready")
         return False
+
+    async def _detect_concurrent_access(self) -> bool:
+        """(v5.9) Detecta popup/mensagem de acesso simultaneo.
+        
+        O portal BMG mostra este popup quando outro login ja esta ativo:
+        'Foi detectado uma possível tentativa de acesso simultâneo.'
+        
+        Pode aparecer como modal, texto na pagina, ou alert.
+        """
+        try:
+            page_text = await self._get_page_text()
+            page_lower = page_text.lower()
+            
+            concurrent_indicators = [
+                "acesso simultâneo",
+                "acesso simultaneo",
+                "tentativa de acesso",
+                "sessão já está ativa",
+                "sessao ja esta ativa",
+                "outra sessão",
+                "outra sessao",
+                "já logado",
+                "ja logado",
+            ]
+            
+            for indicator in concurrent_indicators:
+                if indicator in page_lower:
+                    logger.warning(f"  ACESSO SIMULTANEO detectado: '{indicator}'")
+                    await self._take_screenshot("concurrent_access_detected")
+                    return True
+            
+            return False
+            
+        except Exception as e:
+            logger.warning(f"  Erro ao detectar acesso simultaneo: {e}")
+            return False
+
+    async def _handle_concurrent_access(self) -> bool:
+        """(v5.9) Trata popup de acesso simultaneo — fecha, logout e re-login.
+        
+        FLUXO:
+        1. Tentar fechar o popup/modal (OK, Fechar, Confirmar)
+        2. Se a sessao ficou invalida, navegar para login
+        3. Re-fazer login completo
+        4. Re-pular biometria
+        5. Esperar portal
+        """
+        logger.info("  === TRATANDO ACESSO SIMULTANEO ===")
+        await self._take_screenshot("concurrent_before_handle")
+        
+        try:
+            # PASSO 1: Tentar fechar popup de acesso simultaneo
+            # Tentar botoes comuns: OK, Fechar, Confirmar, Continuar
+            popup_closed = False
+            for sel in [
+                "button:has-text('OK')", "button:has-text('Ok')",
+                "button:has-text('Fechar')", "button:has-text('Confirmar')",
+                "button:has-text('Continuar')", "button:has-text('Sim')",
+                ".swal2-confirm", ".bootbox-accept",
+                ".modal-footer button.btn-primary",
+                ".modal-footer button.btn-warning",
+                "button.btn-primary",
+            ]:
+                try:
+                    btn = await self.page.query_selector(sel)
+                    if btn and await btn.is_visible():
+                        await btn.click()
+                        logger.info(f"  Popup acesso simultaneo fechado via: {sel}")
+                        popup_closed = True
+                        await asyncio.sleep(2)
+                        break
+                except Exception:
+                    continue
+            
+            # Tentar JS fallback para fechar qualquer modal
+            if not popup_closed:
+                await self._try_close_popup_js()
+                await asyncio.sleep(2)
+            
+            # PASSO 2: Verificar estado apos fechar popup
+            await self._take_screenshot("concurrent_after_close")
+            current_url = self.page.url
+            page_text = await self._get_page_text()
+            page_lower = page_text.lower()
+            
+            # Se voltou para tela de login ou ainda mostra acesso simultaneo
+            needs_relogin = (
+                "cas/login" in current_url
+                or "acesso simultâneo" in page_lower
+                or "acesso simultaneo" in page_lower
+                or "login" in page_lower and "entrar" in page_lower
+            )
+            
+            if not needs_relogin:
+                # Popup fechou e estamos no portal — verificar se tela esta OK
+                if "dnabmg.help.com.br" in current_url:
+                    logger.info("  Acesso simultaneo resolvido — portal ativo!")
+                    return True
+            
+            # PASSO 3: Re-login necessario
+            logger.info("  Re-login necessario apos acesso simultaneo...")
+            self.is_logged_in = False
+            
+            # Esperar um pouco antes de re-tentar (sessao anterior precisa expirar)
+            logger.info("  Aguardando 5s para sessao anterior encerrar...")
+            await asyncio.sleep(5)
+            
+            # Navegar para login
+            login_url = self.config.get("login_url",
+                "https://portalfranqueado.help.com.br/cas/login"
+                "?service=https%3A%2F%2Fdnabmg.help.com.br%2Flogin%2Fcas"
+            )
+            await self.page.goto(login_url, wait_until="networkidle", timeout=15000)
+            await asyncio.sleep(2)
+            
+            # Re-fazer login
+            if await self.execute_login():
+                await self.skip_biometric()
+                
+                # Verificar se acesso simultaneo aconteceu de novo
+                concurrent_again = await self._detect_concurrent_access()
+                if concurrent_again:
+                    logger.error("  ACESSO SIMULTANEO PERSISTENTE — aguardando 30s")
+                    await asyncio.sleep(30)
+                    # Ultima tentativa
+                    await self.page.goto(login_url, wait_until="networkidle", timeout=15000)
+                    await asyncio.sleep(2)
+                    if await self.execute_login():
+                        await self.skip_biometric()
+                        return True
+                    return False
+                
+                return True
+            else:
+                logger.error("  Re-login falhou!")
+                return False
+        
+        except Exception as e:
+            logger.error(f"  Erro ao tratar acesso simultaneo: {e}")
+            await self._take_screenshot("concurrent_error")
+            return False
 
     # =========================================================================
     # FASE 3: SELECIONAR BALDE
@@ -1014,6 +1175,59 @@ IMPORTANTE:
                 
         except Exception as e:
             logger.warning(f"  JS busca '{search_text}' falhou: {e}")
+            return False
+
+    async def _check_subbalde_visible(self, target_text: str) -> bool:
+        """(v5.9) Verifica se o sub-balde esta visivel na pagina.
+        
+        Apos clicar no balde nivel 1, os sub-baldes devem aparecer.
+        Se nao aparecem, o click pode ter falhado ou causado hover errado.
+        """
+        try:
+            result = await self.page.evaluate("""
+                (targetText) => {
+                    const normalize = (s) => s.normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .toLowerCase().trim();
+                    const target = normalize(targetText);
+                    
+                    const links = document.querySelectorAll('a, td, span');
+                    for (const el of links) {
+                        const text = normalize((el.textContent || '').trim());
+                        if (text === target || text.includes(target)) {
+                            if (el.offsetWidth > 0 && el.offsetHeight > 0) {
+                                const rect = el.getBoundingClientRect();
+                                if (rect.y > 100 && rect.y < window.innerHeight) {
+                                    // Verificar que o texto nao eh muito longo (evitar div pai)
+                                    if ((el.textContent || '').trim().length < 80) {
+                                        return {
+                                            found: true,
+                                            text: (el.textContent || '').trim().substring(0, 40),
+                                            tag: el.tagName.toLowerCase(),
+                                            x: Math.round(rect.x + rect.width / 2),
+                                            y: Math.round(rect.y + rect.height / 2),
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return { found: false };
+                }
+            """, target_text)
+            
+            if result and result.get("found"):
+                logger.info(
+                    f"  [CHECK] Sub-balde '{target_text}' VISIVEL: "
+                    f"tag={result['tag']} text='{result['text']}' ({result['x']},{result['y']})"
+                )
+                return True
+            else:
+                logger.info(f"  [CHECK] Sub-balde '{target_text}' NAO visivel na pagina")
+                return False
+                
+        except Exception as e:
+            logger.warning(f"  [CHECK] Erro ao verificar sub-balde: {e}")
             return False
 
     async def _js_click_subbalde(self, target_text: str) -> bool:
@@ -1445,13 +1659,38 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             logger.info(f"  >>> Balde nivel 1 '{nivel_1}' clicado!")
             await self._take_screenshot("balde_nivel1_clicked")
 
-            # 3.3 Esperar sub-menu expandir
+            # 3.3 (v5.9) Esperar sub-menu expandir E VERIFICAR
             logger.info("Esperando sub-menu abrir...")
             await asyncio.sleep(3)
             
             # Diagnostico apos expandir
             await self._diagnose_page_elements()
             await self._take_screenshot("balde_after_expand")
+            
+            # (v5.9) VERIFICAR se sub-baldes realmente apareceram
+            # Buscar se o texto do nivel_2 existe em algum <a> visivel
+            sub_visible = await self._check_subbalde_visible(nivel_2)
+            if not sub_visible:
+                logger.warning(f"  Sub-baldes NAO expandiram! '{nivel_2}' nao visivel.")
+                logger.info(f"  Re-tentando: clicar nivel 1 novamente...")
+                
+                for retry_expand in range(3):
+                    # Clicar nivel 1 de novo para expandir
+                    # Primeiro via JS (sem hover), depois via Playwright
+                    expand_clicked = await self._js_click_subbalde(nivel_1)
+                    if not expand_clicked:
+                        expand_clicked = await self._click_element_by_text_js(
+                            nivel_1, area="below_nav", prefer_tag="a"
+                        )
+                    
+                    await asyncio.sleep(3)
+                    sub_visible = await self._check_subbalde_visible(nivel_2)
+                    if sub_visible:
+                        logger.info(f"  Sub-baldes expandiram na tentativa {retry_expand + 1}!")
+                        await self._diagnose_page_elements()
+                        break
+                    else:
+                        logger.info(f"  Tentativa {retry_expand + 1}/3: sub-baldes ainda nao visiveis")
 
             # 3.4 Clicar no sub-balde
             # =====================================================
@@ -2006,6 +2245,8 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 "finalizar atendimento",
                 "benefício bloqueado", "beneficio bloqueado",
                 "operação não permitida", "operacao nao permitida",
+                "acesso simultâneo", "acesso simultaneo",  # v5.9: Sessao duplicada
+                "tentativa de acesso",                    # v5.9: Acesso simultaneo
             ]
             for text in popup_texts:
                 if text in page_lower:
@@ -2584,7 +2825,15 @@ Retorne JSON:
             # FASE 2: Pular biometria
             await self.skip_biometric()
 
-            # FASE 2.5: Fechar popups pos-login/biometria
+            # FASE 2.5 (v5.9): Detectar ACESSO SIMULTANEO
+            concurrent = await self._detect_concurrent_access()
+            if concurrent:
+                logger.warning("ACESSO SIMULTANEO detectado pos-biometria!")
+                handled = await self._handle_concurrent_access()
+                if not handled:
+                    return {"error": "Acesso simultaneo nao resolvido", "results": []}
+
+            # FASE 2.6: Fechar popups pos-login/biometria
             logger.info("Verificando popups pos-login...")
             popups_pre = await self._close_all_popups()
             if popups_pre > 0:
