@@ -1767,37 +1767,207 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 logger.info(f"  {popups} popup(s) fechado(s) antes de selecionar balde")
                 await asyncio.sleep(1)
 
-            # 3.1 Primeiro, precisamos encontrar e clicar no MENU "Atendimento"
-            # O portal BMG tem um menu horizontal: Home | Principal | Indicadores | ... | Atendimento
-            # Precisamos clicar em "Atendimento" para expandir a tela de baldes
-            # POREM: se ja estamos na tela de baldes (texto "Escolha uma base"), pular
-            logger.info("Verificando se menu Atendimento precisa ser clicado...")
+            # 3.1 NAVEGAR PARA TELA DE PROSPECCAO (BALDES)
+            # v6.1 REESCRITO: O portal BMG eh SPA Angular. "Atendimento" nao eh
+            # um link <a> visivel na navbar — esta dentro de dropdown de "Principal"
+            # ou "Indicadores". Em vez de tentar hover+click em menus complexos,
+            # navegamos DIRETAMENTE para a URL de prospeccao.
+            #
+            # URL conhecida: dnabmg.help.com.br/#/proposta/prospeccao
+            
+            logger.info("Verificando se tela de baldes ja esta visivel...")
             page_text_lower = (await self._get_page_text()).lower()
             
-            if "escolha uma base" not in page_text_lower:
-                logger.info("  Tela de baldes nao visivel - clicando menu Atendimento...")
-                await self._click_element_by_text_js("Atendimento", area="all", prefer_tag="a")
-                await asyncio.sleep(3)
-                await self._take_screenshot("after_atendimento_click")
+            baldes_visible = any(x in page_text_lower for x in [
+                "escolha uma base", "base de clientes",
+                "crédito na conta", "credito na conta",
+                "cnc novo", "cnc refinanciamento",
+                "antecipação de benefício", "antecipacao de beneficio",
+            ])
+            
+            if not baldes_visible:
+                logger.info("  Tela de baldes NAO visivel. Navegando diretamente...")
+                
+                # ESTRATEGIA A: Navegacao direta por URL (mais confiavel)
+                prospeccao_urls = [
+                    "https://dnabmg.help.com.br/#/proposta/prospeccao",
+                    "https://dnabmg.help.com.br/#/atendimento",
+                    "https://dnabmg.help.com.br/#/proposta/atendimento",
+                ]
+                
+                for nav_url in prospeccao_urls:
+                    logger.info(f"  Tentando navegar para: {nav_url}")
+                    try:
+                        await self.page.goto(nav_url, wait_until="domcontentloaded", timeout=15000)
+                        await asyncio.sleep(4)
+                        
+                        # Verificar se baldes apareceram
+                        page_text_after = (await self._get_page_text()).lower()
+                        if any(x in page_text_after for x in [
+                            "escolha uma base", "base de clientes",
+                            "crédito na conta", "credito na conta",
+                        ]):
+                            logger.info(f"  >>> Tela de baldes carregada via URL: {nav_url}")
+                            await self._take_screenshot("baldes_via_url")
+                            baldes_visible = True
+                            break
+                        else:
+                            logger.info(f"  URL {nav_url} nao mostrou tela de baldes")
+                    except Exception as e:
+                        logger.warning(f"  Navegacao para {nav_url} falhou: {e}")
+                
+                # ESTRATEGIA B: Se URL direta nao funcionou, tentar clicar
+                # nos menus via JS — buscar link "Atendimento" dentro de dropdowns
+                if not baldes_visible:
+                    logger.info("  URLs diretas falharam. Tentando menus dropdown...")
+                    
+                    # Tentar hover em "Principal" e clicar "Atendimento"
+                    # O dropdown aparece quando passamos o mouse sobre o item pai
+                    dropdown_menus = ["Principal", "Indicadores", "Home"]
+                    
+                    for menu_name in dropdown_menus:
+                        logger.info(f"  Tentando hover em '{menu_name}' para achar 'Atendimento'...")
+                        try:
+                            # Buscar o link do menu pai via JS
+                            hover_result = await self.page.evaluate(f"""
+                                () => {{
+                                    const links = document.querySelectorAll('nav a, .navbar a, .nav a, header a');
+                                    for (const a of links) {{
+                                        const text = (a.textContent || '').trim();
+                                        if (text === '{menu_name}') {{
+                                            const rect = a.getBoundingClientRect();
+                                            if (rect.width > 0 && rect.height > 0) {{
+                                                return {{found: true, x: rect.x + rect.width/2, y: rect.y + rect.height/2}};
+                                            }}
+                                        }}
+                                    }}
+                                    return {{found: false}};
+                                }}
+                            """)
+                            
+                            if hover_result and hover_result.get("found"):
+                                # Hover sobre o menu pai para abrir dropdown
+                                await self.page.mouse.move(
+                                    hover_result["x"], hover_result["y"]
+                                )
+                                await asyncio.sleep(1.5)  # Esperar dropdown abrir
+                                
+                                # Agora buscar "Atendimento" no dropdown que apareceu
+                                atend_result = await self.page.evaluate("""
+                                    () => {
+                                        // Buscar links que contenham exatamente "Atendimento"
+                                        const links = document.querySelectorAll('a, li a, .dropdown-menu a, ul.dropdown-menu a');
+                                        for (const a of links) {
+                                            const text = (a.textContent || '').trim();
+                                            // Texto exato ou muito proximo
+                                            if (text === 'Atendimento' || text === 'Agenda Atendimento') {
+                                                const rect = a.getBoundingClientRect();
+                                                if (rect.width > 0 && rect.height > 0 && rect.y > 0) {
+                                                    const style = window.getComputedStyle(a);
+                                                    if (style.display !== 'none' && style.visibility !== 'hidden') {
+                                                        return {
+                                                            found: true,
+                                                            text: text,
+                                                            x: rect.x + rect.width/2,
+                                                            y: rect.y + rect.height/2,
+                                                            href: a.href || ''
+                                                        };
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        return {found: false};
+                                    }
+                                """)
+                                
+                                if atend_result and atend_result.get("found"):
+                                    logger.info(
+                                        f"  Dropdown de '{menu_name}': encontrou "
+                                        f"'{atend_result['text']}' em "
+                                        f"({atend_result['x']:.0f}, {atend_result['y']:.0f})"
+                                    )
+                                    # Click via JS puro (sem mover mouse)
+                                    await self.page.evaluate("""
+                                        (target) => {
+                                            const links = document.querySelectorAll('a');
+                                            for (const a of links) {
+                                                const text = (a.textContent || '').trim();
+                                                if (text === target) {
+                                                    a.click();
+                                                    return true;
+                                                }
+                                            }
+                                            return false;
+                                        }
+                                    """, atend_result["text"])
+                                    await asyncio.sleep(4)
+                                    
+                                    page_text_after = (await self._get_page_text()).lower()
+                                    if any(x in page_text_after for x in [
+                                        "escolha uma base", "base de clientes",
+                                        "crédito na conta", "credito na conta",
+                                    ]):
+                                        logger.info(f"  >>> Tela de baldes carregada via menu '{menu_name}'!")
+                                        await self._take_screenshot("baldes_via_menu")
+                                        baldes_visible = True
+                                        break
+                                
+                        except Exception as e:
+                            logger.debug(f"  Hover menu '{menu_name}' falhou: {e}")
+                
+                # ESTRATEGIA C: Tentar clicar em qualquer elemento visivel com texto "Atendimento"
+                if not baldes_visible:
+                    logger.info("  Ultima tentativa: click generico em 'Atendimento'...")
+                    await self._click_element_by_text_js("Atendimento", area="all", prefer_tag="a")
+                    await asyncio.sleep(4)
+                    await self._take_screenshot("after_atendimento_click")
+                    
+                    page_text_after = (await self._get_page_text()).lower()
+                    baldes_visible = any(x in page_text_after for x in [
+                        "escolha uma base", "base de clientes",
+                        "crédito na conta", "credito na conta",
+                    ])
+                
+                if not baldes_visible:
+                    logger.warning("  AVISO: Tela de baldes pode nao ter carregado corretamente")
+                    await self._take_screenshot("baldes_not_found_warning")
+                    await self._save_unknown_screen(
+                        context="Tela de baldes nao apareceu apos todas as tentativas",
+                        details="Tentativas: URLs diretas (prospeccao/atendimento), "
+                                "hover dropdown (Principal/Indicadores/Home), click generico Atendimento"
+                    )
             else:
-                logger.info("  Tela de baldes ja visivel (Escolha uma base)")
+                logger.info("  Tela de baldes ja visivel!")
 
             # 3.2 Clicar no balde nivel 1 (com normalizacao de acentos)
             logger.info(f"Clicando no balde: '{nivel_1}'")
+            await self._diagnose_page_elements()  # v6.1: diagnostico ANTES de buscar balde
             
             balde_clicked = False
             
-            # ESTRATEGIA 1: JS com normalizacao de acentos FILTRANDO area abaixo do nav
-            # Isso evita clicar em menus de navegacao que contem texto similar
+            # ESTRATEGIA 1: JS com prefer_tag="td" (baldes em tabela) abaixo da nav
             balde_clicked = await self._click_element_by_text_js(
                 nivel_1, area="below_nav", prefer_tag="td"
             )
             
-            # ESTRATEGIA 2: JS sem filtro de area (mais amplo)
+            # ESTRATEGIA 1b: JS com prefer_tag="a" (baldes como links) abaixo da nav
             if not balde_clicked:
-                logger.info(f"  Tentando busca JS sem filtro de area...")
+                logger.info(f"  Tentando com prefer_tag='a' abaixo da nav...")
+                balde_clicked = await self._click_element_by_text_js(
+                    nivel_1, area="below_nav", prefer_tag="a"
+                )
+            
+            # ESTRATEGIA 2: JS sem filtro de area (mais amplo), td primeiro depois a
+            if not balde_clicked:
+                logger.info(f"  Tentando busca JS sem filtro de area (td)...")
                 balde_clicked = await self._click_element_by_text_js(
                     nivel_1, area="all", prefer_tag="td"
+                )
+            
+            if not balde_clicked:
+                logger.info(f"  Tentando busca JS sem filtro de area (a)...")
+                balde_clicked = await self._click_element_by_text_js(
+                    nivel_1, area="all", prefer_tag="a"
                 )
             
             # ESTRATEGIA 3: Seletores Playwright com variantes de acento
