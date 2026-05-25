@@ -109,6 +109,174 @@ class BMGFlowExecutor:
         # Configuracoes
         self.screenshot_dir = config.get("screenshot_dir", "agent_python/screenshots")
         os.makedirs(self.screenshot_dir, exist_ok=True)
+        
+        # v6.1: SISTEMA DE TELAS DESCONHECIDAS (para aprendizado)
+        # Armazena telas que o agente NAO conseguiu resolver sozinho
+        # para o usuario enviar ao desenvolvedor e ensinar o GPT
+        self.unknown_screens: List[Dict[str, str]] = []
+        self.unknown_dir = os.path.join(self.screenshot_dir, "TELAS_DESCONHECIDAS")
+        os.makedirs(self.unknown_dir, exist_ok=True)
+
+    # =========================================================================
+    # SISTEMA DE APRENDIZADO: Telas nao reconhecidas (v6.1)
+    # =========================================================================
+
+    async def _save_unknown_screen(self, context: str, details: str = "") -> str:
+        """Salva screenshot de tela que o agente NAO conseguiu resolver.
+        
+        v6.1: LOOP DE APRENDIZADO
+        1. Salva screenshot em pasta dedicada (TELAS_DESCONHECIDAS/)
+        2. Salva contexto em arquivo .txt ao lado do screenshot
+        3. Exibe BANNER GRANDE no terminal para o usuario ver
+        4. No resumo final, lista todas as telas para envio
+        
+        Args:
+            context: O que o agente estava tentando fazer
+            details: Detalhes extras (HTML do popup, texto da tela, etc)
+        
+        Returns:
+            Caminho do screenshot salvo
+        """
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        seq = len(self.unknown_screens) + 1
+        
+        # Salvar screenshot
+        img_name = f"DESCONHECIDA_{seq:02d}_{timestamp}.png"
+        img_path = os.path.join(self.unknown_dir, img_name)
+        
+        try:
+            await self.page.screenshot(path=img_path, full_page=True)
+        except Exception as e:
+            logger.error(f"  Falha ao salvar screenshot desconhecido: {e}")
+            img_path = ""
+        
+        # Extrair texto da pagina para contexto
+        page_text = ""
+        page_url = ""
+        try:
+            page_text = await self._get_page_text()
+            page_text = page_text[:2000]  # Limitar tamanho
+            page_url = self.page.url
+        except Exception:
+            pass
+        
+        # Extrair HTML do modal (se existir)
+        modal_html = ""
+        try:
+            modal_html = await self.page.evaluate("""
+                () => {
+                    const modals = document.querySelectorAll(
+                        '.modal.show, .modal[style*="display: block"], [role="dialog"], ' +
+                        '.swal2-container, .bootbox, .ui-dialog'
+                    );
+                    let html = '';
+                    for (const m of modals) {
+                        const rect = m.getBoundingClientRect();
+                        if (rect.width > 0 && rect.height > 0) {
+                            html += '--- MODAL (' + m.className + ') ---\\n';
+                            html += m.innerHTML.substring(0, 1500) + '\\n\\n';
+                        }
+                    }
+                    return html || 'Nenhum modal visivel encontrado no DOM';
+                }
+            """)
+        except Exception:
+            modal_html = "Erro ao extrair HTML"
+        
+        # Salvar arquivo de contexto .txt
+        txt_name = f"DESCONHECIDA_{seq:02d}_{timestamp}.txt"
+        txt_path = os.path.join(self.unknown_dir, txt_name)
+        try:
+            with open(txt_path, "w", encoding="utf-8") as f:
+                f.write(f"TELA DESCONHECIDA #{seq}\n")
+                f.write(f"{'=' * 60}\n")
+                f.write(f"Data/Hora: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}\n")
+                f.write(f"URL: {page_url}\n")
+                f.write(f"Contexto: {context}\n")
+                f.write(f"Detalhes: {details}\n")
+                f.write(f"Screenshot: {img_name}\n")
+                f.write(f"\n{'=' * 60}\n")
+                f.write(f"HTML DO MODAL:\n{modal_html}\n")
+                f.write(f"\n{'=' * 60}\n")
+                f.write(f"TEXTO VISIVEL DA PAGINA:\n{page_text}\n")
+        except Exception:
+            pass
+        
+        # Registrar na lista
+        record = {
+            "seq": seq,
+            "timestamp": timestamp,
+            "context": context,
+            "details": details,
+            "screenshot": img_path,
+            "txt": txt_path,
+            "url": page_url,
+        }
+        self.unknown_screens.append(record)
+        
+        # ====== BANNER GRANDE NO TERMINAL ======
+        logger.warning("")
+        logger.warning("!" * 70)
+        logger.warning("!  ⚠️  TELA DESCONHECIDA ENCONTRADA — PRECISO DE AJUDA!  ⚠️")
+        logger.warning("!" * 70)
+        logger.warning(f"!  Tela #{seq}")
+        logger.warning(f"!  Contexto: {context}")
+        if details:
+            logger.warning(f"!  Detalhe: {details[:80]}")
+        logger.warning(f"!  URL: {page_url}")
+        logger.warning(f"!")
+        logger.warning(f"!  Screenshot salvo em:")
+        logger.warning(f"!    {img_path}")
+        logger.warning(f"!  Contexto salvo em:")
+        logger.warning(f"!    {txt_path}")
+        logger.warning(f"!")
+        logger.warning(f"!  >>> ENVIE este screenshot para o desenvolvedor <<<")
+        logger.warning(f"!  >>> para que o agente APRENDA a lidar com esta tela <<<")
+        logger.warning("!" * 70)
+        logger.warning("")
+        
+        return img_path
+
+    def _print_unknown_screens_summary(self):
+        """Imprime resumo de TODAS as telas desconhecidas no final da sessao.
+        
+        v6.1: Exibe lista clara para o usuario saber exatamente quais
+        screenshots enviar para o desenvolvedor.
+        """
+        if not self.unknown_screens:
+            logger.info("  Telas desconhecidas: 0 (agente resolveu tudo sozinho!)")
+            return
+        
+        count = len(self.unknown_screens)
+        logger.warning("")
+        logger.warning("=" * 70)
+        logger.warning(f"  ⚠️  {count} TELA(S) DESCONHECIDA(S) ENCONTRADA(S)")
+        logger.warning("=" * 70)
+        logger.warning("")
+        logger.warning("  O agente NAO conseguiu resolver estas situacoes.")
+        logger.warning("  Envie os screenshots abaixo para o desenvolvedor")
+        logger.warning("  para que o GPT APRENDA a lidar com elas.")
+        logger.warning("")
+        logger.warning(f"  📁 Pasta: {self.unknown_dir}")
+        logger.warning("")
+        
+        for rec in self.unknown_screens:
+            logger.warning(f"  ──── Tela #{rec['seq']} ────")
+            logger.warning(f"  Contexto: {rec['context']}")
+            if rec.get("details"):
+                logger.warning(f"  Detalhe:  {rec['details'][:80]}")
+            logger.warning(f"  Imagem:   {os.path.basename(rec['screenshot'])}")
+            logger.warning(f"  Info:     {os.path.basename(rec['txt'])}")
+            logger.warning("")
+        
+        logger.warning("  📌 COMO ENVIAR:")
+        logger.warning(f"     1. Abra a pasta: {self.unknown_dir}")
+        logger.warning(f"     2. Envie os {count} screenshot(s) .png")
+        logger.warning(f"     3. Envie os {count} arquivo(s) .txt de contexto")
+        logger.warning(f"     4. O desenvolvedor vai ensinar o GPT a resolver")
+        logger.warning("")
+        logger.warning("=" * 70)
+        logger.warning("")
 
     # =========================================================================
     # INTELIGENCIA: Vision AI para tomada de decisao
@@ -180,12 +348,23 @@ IMPORTANTE:
                 
                 try:
                     analysis = json.loads(raw)
+                    screen_type = analysis.get('screen_type', '?')
+                    rec_action = analysis.get('recommended_action', '?')
                     logger.info(
-                        f"  [VISION AI] Tela: {analysis.get('screen_type', '?')} | "
-                        f"Acao: {analysis.get('recommended_action', '?')} | "
+                        f"  [VISION AI] Tela: {screen_type} | "
+                        f"Acao: {rec_action} | "
                         f"Popup: {analysis.get('has_popup', False)} | "
                         f"Scroll: {analysis.get('needs_scroll', False)}"
                     )
+                    
+                    # v6.1: Se o GPT diz que a tela eh desconhecida, registrar!
+                    if screen_type == "desconhecida":
+                        desc = analysis.get("description", "GPT nao reconheceu esta tela")
+                        await self._save_unknown_screen(
+                            context=f"Vision AI: tela desconhecida durante '{context}'",
+                            details=f"GPT descricao: {desc} | Acao recomendada: {rec_action}"
+                        )
+                    
                     return analysis
                 except json.JSONDecodeError:
                     logger.warning(f"  [VISION AI] JSON invalido: {raw[:200]}")
@@ -646,6 +825,10 @@ IMPORTANTE:
             else:
                 logger.error(f"Login falhou apos 30s. URL: {self.page.url}")
                 await self._take_screenshot("login_failed")
+                await self._save_unknown_screen(
+                    context="Login falhou apos 30 segundos",
+                    details=f"URL final: {self.page.url}. Formulario pode ter mudado."
+                )
                 return False
 
         except Exception as e:
@@ -810,6 +993,10 @@ IMPORTANTE:
             # Nao conseguiu pular - screenshot e tentar continuar mesmo assim
             logger.warning("  NAO CONSEGUIU CLICAR PULAR - tentando continuar...")
             await self._take_screenshot("biometric_pular_not_found")
+            await self._save_unknown_screen(
+                context="Botao 'Pular' da biometria nao encontrado",
+                details="Nenhuma das estrategias encontrou o botao Pular. Tela pode ter mudado."
+            )
             
             # Esperar um pouco - talvez a tela de biometria tenha timeout
             await asyncio.sleep(5)
@@ -896,6 +1083,10 @@ IMPORTANTE:
         
         logger.warning(f"Portal nao carregou em {timeout_s}s")
         await self._take_screenshot("portal_not_ready")
+        await self._save_unknown_screen(
+            context="Portal nao ficou pronto apos login + biometria",
+            details=f"URL: {self.page.url}. Portal pode estar em manutencao ou tela mudou."
+        )
         return False
 
     async def _detect_concurrent_access(self) -> bool:
@@ -1654,6 +1845,11 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             if not balde_clicked:
                 logger.error(f"Falha ao selecionar balde nivel 1: '{nivel_1}'")
                 await self._take_screenshot("balde_nivel1_failed")
+                await self._save_unknown_screen(
+                    context=f"Falha ao selecionar balde nivel 1: '{nivel_1}'",
+                    details="4 estrategias tentadas: _click_element_by_text_js, "
+                            "Playwright click, _js_click_subbalde, Vision AI. Nenhuma funcionou."
+                )
                 return False
             
             logger.info(f"  >>> Balde nivel 1 '{nivel_1}' clicado!")
@@ -1727,6 +1923,11 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             if not sub_clicked:
                 logger.error(f"Falha ao selecionar sub-balde: '{nivel_2}'")
                 await self._take_screenshot("subbalde_failed")
+                await self._save_unknown_screen(
+                    context=f"Falha ao selecionar sub-balde: '{nivel_2}'",
+                    details="3 estrategias tentadas: JS click, Playwright dispatchEvent, "
+                            "Vision AI. Menu pode ter mudado de estrutura."
+                )
                 return False
 
             # 3.5 Esperar cliente carregar e VERIFICAR que carregou
@@ -2057,6 +2258,12 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             result.error_message = str(e)
             result.screenshots.append(await self._take_screenshot("client_error"))
             
+            # v6.1: Salvar tela desconhecida quando der erro inesperado
+            await self._save_unknown_screen(
+                context=f"Erro inesperado ao processar cliente (CPF: {result.cpf})",
+                details=f"Exception: {str(e)[:200]}"
+            )
+            
             self.clients_error += 1
             self.consecutive_errors += 1
             
@@ -2248,8 +2455,23 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                     # Tentar no canto inferior direito (longe de navbar)
                     await self.page.mouse.click(cx + 400, cy + 300)
                     await asyncio.sleep(0.3)
+                    # Verificar se finalmente fechou
+                    still_open = await self._detect_popup()
+                    if not still_open:
+                        closed = True
                 except Exception as e:
                     logger.debug(f"  Ultimo recurso falhou: {e}")
+            
+            # v6.1: TELA DESCONHECIDA — todas as 7 estrategias falharam!
+            if not closed:
+                logger.error("  ❌ TODAS AS 7 ESTRATEGIAS FALHARAM para fechar este popup!")
+                await self._save_unknown_screen(
+                    context=f"Popup nao fechado (tentativa {attempt + 1} de {max_attempts})",
+                    details="7 estrategias tentadas: Escape, Seletores CSS, JS botoes, "
+                            "JS X/close, Vision+Rules, Backdrop, Centro+Escape. "
+                            "NENHUMA funcionou."
+                )
+                # Tentar seguir em frente mesmo assim (o popup pode nao bloquear)
             
             popups_closed += 1
             await asyncio.sleep(1)  # Esperar animacao do modal fechar
@@ -3307,6 +3529,10 @@ Retorne JSON:
         logger.info(f"  Pulados: {summary['skipped']}")
         logger.info(f"  Erros: {summary['errors']}")
         logger.info(f"  Vision calls: {summary['vision_calls']}")
+        logger.info(f"  Telas desconhecidas: {len(self.unknown_screens)}")
         logger.info("=" * 80)
+
+        # v6.1: RESUMO DE TELAS DESCONHECIDAS (para aprendizado)
+        self._print_unknown_screens_summary()
 
         return summary

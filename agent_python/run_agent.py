@@ -132,7 +132,7 @@ def print_banner():
  ║                                                              ║
  ║          EXTRATOR CNC - Agente de Ativacao de Leads          ║
  ║          Portal BMG (portalfranqueado.help.com.br)           ║
- ║          v6.0 - Popup killer agressivo + 7 estrategias        ║
+ ║          v6.1 - Aprendizado: telas desconhecidas + popup v6    ║
  ║                                                              ║
  ╚══════════════════════════════════════════════════════════════╝
 """
