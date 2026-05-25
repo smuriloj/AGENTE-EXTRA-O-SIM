@@ -132,7 +132,7 @@ def print_banner():
  ║                                                              ║
  ║          EXTRATOR CNC - Agente de Ativacao de Leads          ║
  ║          Portal BMG (portalfranqueado.help.com.br)           ║
- ║          v6.1 - Aprendizado: telas desconhecidas + popup v6    ║
+ ║          v6.2 - Browser NUNCA fecha sozinho + aprendizado      ║
  ║                                                              ║
  ╚══════════════════════════════════════════════════════════════╝
 """
@@ -238,142 +238,190 @@ async def main():
     # Validar caminho do Excel
     baldes_path = CONFIG["baldes_path"]
 
+    # ==========================================================
+    # IMPORTAR MODULOS
+    # ==========================================================
     try:
-        # =====================================================
-        # IMPORTAR MODULOS
-        # =====================================================
         from playwright.async_api import async_playwright
         from modules.vision_module import VisionModule
         from modules.excel_manager import ExcelManager
         from modules.bmg_flow_executor import BMGFlowExecutor
         from modules.anti_detection import AntiDetection, HumanProfile
         from rules.rule_engine import RuleEngine
-
-        # =====================================================
-        # INICIALIZAR EXCEL
-        # =====================================================
-        logger.info("Inicializando Excel...")
-        excel = ExcelManager(baldes_path)
-        
-        if os.path.exists(baldes_path):
-            backup_path = excel.create_backup()
-            logger.info(f"Backup: {backup_path}")
-
-        existing_cpfs = excel.get_existing_cpfs()
-        logger.info(f"CPFs existentes: {len(existing_cpfs)}")
-
-        # =====================================================
-        # INICIALIZAR VISION MODULE
-        # =====================================================
-        vision = VisionModule(
-            api_key=CONFIG["openai_api_key"],
-            screenshot_dir=str(SCREENSHOTS_DIR),
-        )
-
-        # =====================================================
-        # INICIALIZAR RULE ENGINE
-        # =====================================================
-        rules = RuleEngine()
-        stats = rules.get_stats()
-        logger.info(
-            f"Motor de regras: {stats['total_rules']} regras "
-            f"({stats['bmg_rules']} BMG-especificas)"
-        )
-
-        # =====================================================
-        # INICIALIZAR ANTI-DETECCAO
-        # =====================================================
-        profile = HumanProfile(
-            typing_speed_wpm=45,
-            typing_variance=0.3,
-            mouse_speed=1.0,
-            pause_between_actions=(0.5, 2.0),
-            error_probability=0.01,
-        )
-        anti = AntiDetection(profile=profile)
-
-        # =====================================================
-        # INICIALIZAR PLAYWRIGHT COM ANTI-DETECCAO
-        # =====================================================
-        logger.info("Iniciando navegador Chrome...")
-        async with async_playwright() as p:
-            # Lancar Chrome (nao headless para reCAPTCHA v3)
-            browser = await p.chromium.launch(
-                headless=CONFIG["headless"],
-                slow_mo=CONFIG["slow_mo"],
-                args=anti.get_browser_args(),
-            )
-
-            # Criar contexto com anti-deteccao
-            context_opts = anti.get_context_options()
-            context_opts["ignore_https_errors"] = True
-            context = await browser.new_context(**context_opts)
-
-            # Injetar script anti-deteccao
-            await context.add_init_script(anti.get_init_script())
-
-            page = await context.new_page()
-            logger.info("Navegador iniciado com anti-deteccao ativada")
-
-            # =====================================================
-            # CRIAR EXECUTOR DE FLUXO
-            # =====================================================
-            flow = BMGFlowExecutor(
-                page=page,
-                vision_module=vision,
-                excel_manager=excel,
-                rule_engine=rules,
-                config=CONFIG,
-                anti_detection=anti,
-            )
-
-            # =====================================================
-            # EXECUTAR SESSAO!
-            # =====================================================
-            logger.info("\n" + "=" * 80)
-            logger.info("  INICIANDO SESSAO DE ATIVACAO")
-            logger.info("=" * 80 + "\n")
-
-            summary = await flow.execute_full_session(
-                nivel_1=CONFIG["balde_nivel_1"],
-                nivel_2=CONFIG["balde_nivel_2"],
-                max_clients=CONFIG["max_clients"],
-            )
-
-            # =====================================================
-            # EXIBIR RESUMO
-            # =====================================================
-            logger.info("\n" + "=" * 80)
-            logger.info("  RESUMO DA SESSAO")
-            logger.info("=" * 80)
-            logger.info(f"  Duracao: {summary.get('duration_formatted', '?')}")
-            logger.info(f"  Clientes processados: {summary.get('total_processed', 0)}")
-            logger.info(f"  Sucesso: {summary.get('success', 0)}")
-            logger.info(f"  Pulados (incompletos): {summary.get('skipped', 0)}")
-            logger.info(f"  Erros: {summary.get('errors', 0)}")
-            logger.info(f"  Vision API calls: {summary.get('vision_calls', 0)}")
-            logger.info(f"  Excel: {baldes_path}")
-            
-            # Estatisticas do Vision
-            vision_stats = vision.get_stats()
-            logger.info(f"  Vision tokens: {vision_stats['total_tokens']}")
-            logger.info(f"  Vision custo estimado: ${vision_stats['estimated_cost_usd']}")
-            logger.info("=" * 80)
-
-            # Fechar navegador
-            await browser.close()
-            logger.info("Navegador fechado")
-
     except ImportError as e:
         logger.error(f"Modulo nao encontrado: {e}")
         logger.error("Instale: pip install -r requirements.txt")
         logger.error("Depois: playwright install chromium")
         sys.exit(1)
+
+    # ==========================================================
+    # INICIALIZAR COMPONENTES
+    # ==========================================================
+    logger.info("Inicializando Excel...")
+    excel = ExcelManager(baldes_path)
+    
+    if os.path.exists(baldes_path):
+        backup_path = excel.create_backup()
+        logger.info(f"Backup: {backup_path}")
+
+    existing_cpfs = excel.get_existing_cpfs()
+    logger.info(f"CPFs existentes: {len(existing_cpfs)}")
+
+    vision = VisionModule(
+        api_key=CONFIG["openai_api_key"],
+        screenshot_dir=str(SCREENSHOTS_DIR),
+    )
+
+    rules = RuleEngine()
+    stats = rules.get_stats()
+    logger.info(
+        f"Motor de regras: {stats['total_rules']} regras "
+        f"({stats['bmg_rules']} BMG-especificas)"
+    )
+
+    profile = HumanProfile(
+        typing_speed_wpm=45,
+        typing_variance=0.3,
+        mouse_speed=1.0,
+        pause_between_actions=(0.5, 2.0),
+        error_probability=0.01,
+    )
+    anti = AntiDetection(profile=profile)
+
+    # ==========================================================
+    # INICIALIZAR PLAYWRIGHT (SEM async with para NAO fechar auto)
+    # v6.2: O browser so fecha com confirmacao do usuario!
+    # ==========================================================
+    logger.info("Iniciando navegador Chrome...")
+    
+    pw = await async_playwright().start()
+    browser = None
+    
+    try:
+        browser = await pw.chromium.launch(
+            headless=CONFIG["headless"],
+            slow_mo=CONFIG["slow_mo"],
+            args=anti.get_browser_args(),
+        )
+
+        context_opts = anti.get_context_options()
+        context_opts["ignore_https_errors"] = True
+        context = await browser.new_context(**context_opts)
+        await context.add_init_script(anti.get_init_script())
+
+        page = await context.new_page()
+        logger.info("Navegador iniciado com anti-deteccao ativada")
+
+        # ======================================================
+        # CRIAR EXECUTOR DE FLUXO
+        # ======================================================
+        flow = BMGFlowExecutor(
+            page=page,
+            vision_module=vision,
+            excel_manager=excel,
+            rule_engine=rules,
+            config=CONFIG,
+            anti_detection=anti,
+        )
+
+        # ======================================================
+        # EXECUTAR SESSAO
+        # ======================================================
+        logger.info("\n" + "=" * 80)
+        logger.info("  INICIANDO SESSAO DE ATIVACAO")
+        logger.info("=" * 80 + "\n")
+
+        summary = await flow.execute_full_session(
+            nivel_1=CONFIG["balde_nivel_1"],
+            nivel_2=CONFIG["balde_nivel_2"],
+            max_clients=CONFIG["max_clients"],
+        )
+
+        # ======================================================
+        # EXIBIR RESUMO
+        # ======================================================
+        logger.info("\n" + "=" * 80)
+        logger.info("  RESUMO DA SESSAO")
+        logger.info("=" * 80)
+        logger.info(f"  Duracao: {summary.get('duration_formatted', '?')}")
+        logger.info(f"  Clientes processados: {summary.get('total_processed', 0)}")
+        logger.info(f"  Sucesso: {summary.get('success', 0)}")
+        logger.info(f"  Pulados (incompletos): {summary.get('skipped', 0)}")
+        logger.info(f"  Erros: {summary.get('errors', 0)}")
+        logger.info(f"  Vision API calls: {summary.get('vision_calls', 0)}")
+        logger.info(f"  Excel: {baldes_path}")
+        
+        vision_stats = vision.get_stats()
+        logger.info(f"  Vision tokens: {vision_stats['total_tokens']}")
+        logger.info(f"  Vision custo estimado: ${vision_stats['estimated_cost_usd']}")
+        logger.info("=" * 80)
+
     except KeyboardInterrupt:
-        logger.info("\nAgente interrompido pelo usuario (Ctrl+C)")
+        logger.info("\n  Agente interrompido pelo usuario (Ctrl+C)")
+
     except Exception as e:
-        logger.critical(f"Erro fatal: {e}", exc_info=True)
-        sys.exit(1)
+        # ==========================================================
+        # v6.2: ERRO — mas NAO fechar o browser!
+        # O usuario precisa ver a tela para diagnostico
+        # ==========================================================
+        logger.critical("")
+        logger.critical("!" * 70)
+        logger.critical("!  ERRO ENCONTRADO — NAVEGADOR MANTIDO ABERTO!")
+        logger.critical("!" * 70)
+        logger.critical(f"!  Erro: {e}")
+        logger.critical("!")
+        logger.critical("!  O navegador continua aberto para voce:")
+        logger.critical("!  1. Ver a tela atual do portal")
+        logger.critical("!  2. Tirar screenshot manualmente se precisar")
+        logger.critical("!  3. Verificar o estado do portal")
+        logger.critical("!" * 70)
+        logger.critical("")
+        
+        # Tentar salvar screenshot de emergencia
+        try:
+            if browser and browser.is_connected():
+                pages = context.pages if context else []
+                if pages:
+                    emergency_path = str(SCREENSHOTS_DIR / f"ERRO_FATAL_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+                    await pages[0].screenshot(path=emergency_path, full_page=True)
+                    logger.info(f"  Screenshot de emergencia salvo: {emergency_path}")
+        except Exception:
+            pass
+
+    # ==============================================================
+    # v6.2: CONFIRMACAO OBRIGATORIA ANTES DE FECHAR O NAVEGADOR
+    # O browser NUNCA fecha sozinho — sempre pede ao usuario
+    # ==============================================================
+    logger.info("")
+    logger.info("=" * 70)
+    logger.info("  NAVEGADOR AINDA ABERTO")
+    logger.info("=" * 70)
+    logger.info("  O navegador permanece aberto para inspecao.")
+    logger.info("  Voce pode verificar a tela do portal agora.")
+    logger.info("")
+    logger.info("  Opcoes:")
+    logger.info("    [ENTER]  = Fechar navegador e encerrar")
+    logger.info("    [Ctrl+C] = Fechar navegador e encerrar")
+    logger.info("=" * 70)
+    
+    try:
+        # Usar asyncio para nao bloquear (Windows compativel)
+        await asyncio.get_event_loop().run_in_executor(
+            None, lambda: input("\n  >>> Pressione ENTER para fechar o navegador... ")
+        )
+    except (KeyboardInterrupt, EOFError):
+        pass
+    
+    # Agora sim fechar tudo
+    logger.info("")
+    logger.info("  Fechando navegador...")
+    try:
+        if browser and browser.is_connected():
+            await browser.close()
+        await pw.stop()
+        logger.info("  Navegador fechado com sucesso.")
+    except Exception as e:
+        logger.debug(f"  Erro ao fechar (pode ser normal): {e}")
 
 
 if __name__ == "__main__":

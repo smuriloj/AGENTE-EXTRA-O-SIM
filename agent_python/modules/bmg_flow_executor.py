@@ -2438,8 +2438,15 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             self.consecutive_errors += 1
             
             if self.consecutive_errors >= self.max_consecutive_errors:
-                logger.critical("MUITOS ERROS CONSECUTIVOS - parar agente!")
-                raise
+                # v6.2: NAO propagar excecao (matava o browser!)
+                # Em vez de raise, salvar tela desconhecida e retornar
+                logger.critical(f"MUITOS ERROS CONSECUTIVOS ({self.consecutive_errors}) - encerrando loop!")
+                await self._save_unknown_screen(
+                    context=f"Muitos erros consecutivos ({self.consecutive_errors})",
+                    details=f"Ultimo erro: {str(e)[:200]}. Loop sera encerrado mas browser permanece aberto."
+                )
+                result.duration_seconds = (datetime.now() - start_time).total_seconds()
+                return result
             
             try:
                 await self._smart_desistir()
@@ -3676,6 +3683,15 @@ Retorne JSON:
 
         except Exception as e:
             logger.critical(f"Erro fatal na sessao: {e}")
+            # v6.2: Salvar tela desconhecida mas NAO propagar excecao
+            # O browser deve permanecer aberto para inspecao
+            try:
+                await self._save_unknown_screen(
+                    context="Erro fatal na sessao",
+                    details=f"Exception: {str(e)[:300]}"
+                )
+            except Exception:
+                pass  # Se ate o save falhar, seguir para resumo
 
         # Resumo
         duration = (datetime.now() - session_start).total_seconds()
