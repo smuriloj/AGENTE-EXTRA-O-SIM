@@ -2556,6 +2556,14 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 await asyncio.sleep(1)
 
             # ============================================
+            # 4.3.5 (v6.4) FECHAR POPUPS BMG AGRESSIVO
+            # ============================================
+            # Popups como "cliente vulneravel", "prova de vida", "script de atendimento"
+            # aparecem LOGO APOS o cliente carregar. Fechar com JS direto + fallback.
+            logger.info("4.3.5 Fechamento agressivo de popups BMG...")
+            await self._close_bmg_known_popups()
+            
+            # ============================================
             # 4.4 CLICAR SIMULAR (scroll inteligente)
             # ============================================
             logger.info("4.4 Clicando SIMULAR...")
@@ -2602,6 +2610,7 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             # Fechar popups que podem aparecer apos simular
             # (ex: "Atencao: prova de vida", "Cliente vulneravel")
+            await self._close_bmg_known_popups()  # v6.4: JS direto primeiro
             post_sim_popups = await self._close_all_popups()
             if post_sim_popups > 0:
                 logger.info(f"  {post_sim_popups} popup(s) fechado(s) pos-simulacao")
@@ -2791,6 +2800,158 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
     # POPUPS - Deteccao e fechamento inteligente
     # =========================================================================
 
+    async def _close_bmg_known_popups(self) -> int:
+        """(v6.4) Fecha popups BMG conhecidos com JS DIRETO — rapido e confiavel.
+        
+        BYPASS do sistema generico _close_all_popups para popups que ja conhecemos.
+        Usa JavaScript puro para encontrar modais visiveis e clicar no botao correto.
+        
+        POPUPS CONHECIDOS BMG:
+        1. 'Atenção: Este é um cliente vulnerável' → Fechar
+        2. 'Atenção: Cliente não realizou a prova de vida' → OK
+        3. 'Script de Atendimento' → Fechar
+        4. 'Finalizar Atendimento' → Confirmar
+        5. 'Acesso simultâneo detectado' → OK / Fechar / Confirmar
+        6. 'Benefício bloqueado' → OK / Fechar
+        7. 'Operação não permitida' → OK
+        
+        Returns:
+            Numero de popups fechados
+        """
+        try:
+            result = await self.page.evaluate("""
+                () => {
+                    // Mapear popups conhecidos → qual botao clicar
+                    const knownPopups = [
+                        { text: 'cliente vulnerável', btn: 'Fechar' },
+                        { text: 'cliente vulneravel', btn: 'Fechar' },
+                        { text: 'prova de vida', btn: 'OK' },
+                        { text: 'script de atendimento', btn: 'Fechar' },
+                        { text: 'finalizar atendimento', btn: 'Confirmar' },
+                        { text: 'acesso simultâneo', btn: ['OK', 'Fechar', 'Confirmar'] },
+                        { text: 'acesso simultaneo', btn: ['OK', 'Fechar', 'Confirmar'] },
+                        { text: 'tentativa de acesso', btn: ['OK', 'Fechar', 'Confirmar'] },
+                        { text: 'benefício bloqueado', btn: ['OK', 'Fechar'] },
+                        { text: 'beneficio bloqueado', btn: ['OK', 'Fechar'] },
+                        { text: 'operação não permitida', btn: ['OK', 'Fechar'] },
+                        { text: 'operacao nao permitida', btn: ['OK', 'Fechar'] },
+                        { text: 'atendimento diferenciado', btn: 'Fechar' },
+                    ];
+                    
+                    let closed = 0;
+                    const details = [];
+                    
+                    // Buscar TODOS os modais visiveis
+                    const modalSelectors = [
+                        '.modal.show', '.modal[style*="display: block"]',
+                        '[role="dialog"]', '.swal2-container', '.bootbox.modal',
+                        '.ui-dialog',
+                    ];
+                    
+                    let modals = [];
+                    for (const sel of modalSelectors) {
+                        for (const m of document.querySelectorAll(sel)) {
+                            const rect = m.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                modals.push(m);
+                            }
+                        }
+                    }
+                    
+                    // Se nenhum modal encontrado por seletor, verificar no body inteiro
+                    if (modals.length === 0) {
+                        // Talvez o portal use um sistema custom de modal
+                        const bodyText = document.body.innerText.toLowerCase();
+                        const hasPopupText = knownPopups.some(p => bodyText.includes(p.text));
+                        if (!hasPopupText) {
+                            return { closed: 0, details: ['Nenhum popup detectado'] };
+                        }
+                        // Se tem texto de popup, usar body como fallback
+                        modals = [document.body];
+                    }
+                    
+                    for (const modal of modals) {
+                        const modalText = (modal.innerText || '').toLowerCase();
+                        
+                        for (const popup of knownPopups) {
+                            if (!modalText.includes(popup.text)) continue;
+                            
+                            // Encontrou popup conhecido! Buscar botao correto
+                            const btnTexts = Array.isArray(popup.btn) ? popup.btn : [popup.btn];
+                            
+                            const buttons = modal.querySelectorAll('button, input[type="button"], a.btn');
+                            let clicked = false;
+                            
+                            for (const btnText of btnTexts) {
+                                for (const btn of buttons) {
+                                    const bt = (btn.textContent || btn.value || '').trim();
+                                    if (bt.toLowerCase() === btnText.toLowerCase() ||
+                                        bt.toLowerCase().includes(btnText.toLowerCase())) {
+                                        // Verificar visibilidade
+                                        const rect = btn.getBoundingClientRect();
+                                        if (rect.width <= 0 || rect.height <= 0) continue;
+                                        
+                                        // CLICK JS DIRETO
+                                        btn.click();
+                                        closed++;
+                                        details.push(
+                                            'Popup "' + popup.text + '" → clicou "' + bt + '" (' +
+                                            btn.tagName.toLowerCase() + ')'
+                                        );
+                                        clicked = true;
+                                        break;
+                                    }
+                                }
+                                if (clicked) break;
+                            }
+                            
+                            // Fallback: se nao achou botao com texto, tentar botao X/close
+                            if (!clicked) {
+                                const closeSelectors = [
+                                    'button.close', '.close', 'button[data-dismiss="modal"]',
+                                    'button[data-bs-dismiss="modal"]', '[aria-label="Close"]',
+                                    '[aria-label="Fechar"]',
+                                ];
+                                for (const sel of closeSelectors) {
+                                    const closeBtn = modal.querySelector(sel);
+                                    if (closeBtn) {
+                                        const rect = closeBtn.getBoundingClientRect();
+                                        if (rect.width > 0 && rect.height > 0) {
+                                            closeBtn.click();
+                                            closed++;
+                                            details.push(
+                                                'Popup "' + popup.text + '" → clicou X/close via ' + sel
+                                            );
+                                            clicked = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            
+                            if (clicked) break; // Um popup por modal
+                        }
+                    }
+                    
+                    return { closed, details };
+                }
+            """)
+            
+            if result and result.get("closed", 0) > 0:
+                for detail in result.get("details", []):
+                    logger.info(f"  [BMG-POPUP] {detail}")
+                await asyncio.sleep(0.5)
+                return result["closed"]
+            else:
+                details = result.get("details", []) if result else []
+                if details and details[0] != "Nenhum popup detectado":
+                    logger.debug(f"  [BMG-POPUP] {details}")
+                return 0
+                
+        except Exception as e:
+            logger.debug(f"  [BMG-POPUP] Erro: {e}")
+            return 0
+
     async def _close_all_popups(self) -> int:
         """Fecha todos os popups usando 7 estrategias escalonadas.
         
@@ -2822,9 +2983,20 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             closed = False
             
-            # EST.0: Escape key — funciona na maioria dos modais Bootstrap/Angular
+            # EST.0 (v6.4): JS direto para popups BMG conhecidos
+            # Mais rapido e confiavel — nao precisa de Escape/seletores
             if not closed:
-                logger.info("  EST.0: Escape key...")
+                bmg_closed = await self._close_bmg_known_popups()
+                if bmg_closed > 0:
+                    logger.info(f"  >>> {bmg_closed} popup(s) BMG fechado(s) via JS direto!")
+                    await asyncio.sleep(0.5)
+                    still_open = await self._detect_popup()
+                    if not still_open:
+                        closed = True
+            
+            # EST.0.5: Escape key — funciona na maioria dos modais Bootstrap/Angular
+            if not closed:
+                logger.info("  EST.0.5: Escape key...")
                 try:
                     await self.page.keyboard.press("Escape")
                     await asyncio.sleep(0.8)
@@ -3860,6 +4032,8 @@ Retorne JSON:
                         break
 
                 # Fechar popups antes de cada cliente
+                # v6.4: JS direto primeiro (mais rapido para popups BMG conhecidos)
+                await self._close_bmg_known_popups()
                 pre_popups = await self._close_all_popups()
                 if pre_popups > 0:
                     logger.info(f"  {pre_popups} popup(s) fechado(s) antes do cliente {client_num}")
