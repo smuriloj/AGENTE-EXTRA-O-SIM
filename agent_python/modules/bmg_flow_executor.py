@@ -1234,6 +1234,232 @@ IMPORTANTE:
     # FASE 3: SELECIONAR BALDE
     # =========================================================================
 
+    async def _js_click_balde_expand(self, target_text: str) -> dict:
+        """(v6.3) Clica no balde nivel 1 via JS PURO para expandir sub-baldes.
+        
+        PROBLEMA (v6.2): _click_element_by_text_js usa human_click (mouse Bezier)
+        que causa hover interference. O <a> 'Credito na Conta' precisa de um click
+        que dispare o Angular/JS event handler para expand do accordion.
+        
+        SOLUCAO: Testar multiplos tipos de click JS puro (sem mover mouse):
+        1. el.click() direto
+        2. dispatchEvent(new MouseEvent('click'))
+        3. dispatchEvent(new PointerEvent('click'))  
+        4. Trigger Angular: angular.element(el).triggerHandler('click')
+        5. jQuery: $(el).trigger('click')
+        
+        Alem disso, ANTES e DEPOIS do click, faz inventario de <a> visiveis
+        para saber se algum novo apareceu (sub-baldes expandiram).
+        
+        Returns:
+            Dict com: clicked (bool), strategy, before_count, after_count,
+                      new_links (lista de <a> que apareceram apos click)
+        """
+        try:
+            result = await self.page.evaluate("""
+                async (targetText) => {
+                    const normalize = (s) => s.normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .toLowerCase().trim();
+                    const target = normalize(targetText);
+                    
+                    // INVENTARIO ANTES: todos os <a> visiveis
+                    function getVisibleLinks() {
+                        const links = [];
+                        for (const a of document.querySelectorAll('a')) {
+                            const rect = a.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0 && rect.y > 100 && rect.y < window.innerHeight) {
+                                links.push({
+                                    text: (a.textContent || '').trim().substring(0, 60),
+                                    tag: a.tagName.toLowerCase(),
+                                    x: Math.round(rect.x + rect.width / 2),
+                                    y: Math.round(rect.y + rect.height / 2),
+                                    w: Math.round(rect.width),
+                                    h: Math.round(rect.height),
+                                    href: (a.href || '').substring(0, 80),
+                                    classes: (a.className || '').substring(0, 60),
+                                    parentClasses: (a.parentElement?.className || '').substring(0, 60),
+                                });
+                            }
+                        }
+                        return links;
+                    }
+                    
+                    const before = getVisibleLinks();
+                    const beforeTexts = new Set(before.map(l => l.text));
+                    
+                    // ENCONTRAR o elemento alvo
+                    let targetEl = null;
+                    let bestScore = 999999;
+                    let bestInfo = {};
+                    
+                    for (const a of document.querySelectorAll('a, span, td, li')) {
+                        const rawText = (a.textContent || '').trim();
+                        const normText = normalize(rawText);
+                        if (!normText.includes(target)) continue;
+                        
+                        const rect = a.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) continue;
+                        if (rect.y <= 100 || rect.y >= window.innerHeight) continue;
+                        
+                        let score = rawText.length;
+                        if (normText === target) score -= 10000;
+                        if (a.tagName.toLowerCase() === 'a') score -= 500;
+                        
+                        if (score < bestScore) {
+                            bestScore = score;
+                            targetEl = a;
+                            bestInfo = {
+                                text: rawText.substring(0, 60),
+                                tag: a.tagName.toLowerCase(),
+                                x: Math.round(rect.x + rect.width / 2),
+                                y: Math.round(rect.y + rect.height / 2),
+                                classes: (a.className || '').substring(0, 60),
+                                parentTag: a.parentElement?.tagName?.toLowerCase() || '',
+                                parentClasses: (a.parentElement?.className || '').substring(0, 80),
+                                score: score,
+                            };
+                        }
+                    }
+                    
+                    if (!targetEl) {
+                        return { clicked: false, reason: 'elemento nao encontrado', before_count: before.length };
+                    }
+                    
+                    // ESTRATEGIAS DE CLICK (testar cada uma e verificar se expandiu)
+                    const strategies = [
+                        {
+                            name: 'el.click()',
+                            fn: (el) => { el.click(); }
+                        },
+                        {
+                            name: 'MouseEvent click',
+                            fn: (el) => {
+                                el.dispatchEvent(new MouseEvent('click', {
+                                    bubbles: true, cancelable: true, view: window
+                                }));
+                            }
+                        },
+                        {
+                            name: 'PointerEvent click',
+                            fn: (el) => {
+                                el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+                                el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+                                el.dispatchEvent(new PointerEvent('click', { bubbles: true }));
+                            }
+                        },
+                        {
+                            name: 'mousedown+mouseup+click',
+                            fn: (el) => {
+                                el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                                el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+                                el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                            }
+                        },
+                        {
+                            name: 'Angular triggerHandler',
+                            fn: (el) => {
+                                if (window.angular) {
+                                    try { angular.element(el).triggerHandler('click'); } catch(e) {}
+                                }
+                                el.click();
+                            }
+                        },
+                        {
+                            name: 'jQuery trigger',
+                            fn: (el) => {
+                                if (window.jQuery || window.$) {
+                                    try { (window.jQuery || window.$)(el).trigger('click'); } catch(e) {}
+                                }
+                                el.click();
+                            }
+                        },
+                    ];
+                    
+                    let usedStrategy = '';
+                    let afterLinks = [];
+                    let newLinks = [];
+                    
+                    for (const strat of strategies) {
+                        try {
+                            strat.fn(targetEl);
+                        } catch(e) {
+                            continue;
+                        }
+                        
+                        // Esperar um pouco para o DOM atualizar
+                        await new Promise(r => setTimeout(r, 1500));
+                        
+                        afterLinks = getVisibleLinks();
+                        newLinks = afterLinks.filter(l => !beforeTexts.has(l.text));
+                        
+                        if (newLinks.length > 0) {
+                            usedStrategy = strat.name;
+                            break;
+                        }
+                    }
+                    
+                    // Se nenhuma estrategia expandiu, reportar
+                    if (newLinks.length === 0) {
+                        usedStrategy = 'todas tentadas - nenhuma expandiu';
+                        afterLinks = getVisibleLinks();
+                    }
+                    
+                    return {
+                        clicked: true,
+                        strategy: usedStrategy,
+                        target_info: bestInfo,
+                        before_count: before.length,
+                        after_count: afterLinks.length,
+                        new_links: newLinks.slice(0, 10),
+                        expanded: newLinks.length > 0,
+                        all_after: afterLinks.slice(0, 20),
+                        // Diagnostico extra: HTML do container pai
+                        parent_html: (targetEl.parentElement?.innerHTML || '').substring(0, 500),
+                        grandparent_html: (targetEl.parentElement?.parentElement?.innerHTML || '').substring(0, 500),
+                    };
+                }
+            """, target_text)
+            
+            if not result:
+                logger.error(f"  [EXPAND] JS retornou null para '{target_text}'")
+                return {"clicked": False}
+            
+            if not result.get("clicked"):
+                logger.warning(f"  [EXPAND] Elemento '{target_text}' nao encontrado: {result.get('reason', '?')}")
+                return result
+            
+            info = result.get("target_info", {})
+            logger.info(
+                f"  [EXPAND] Clicou em '{info.get('text', '?')}' tag={info.get('tag', '?')} "
+                f"em ({info.get('x', '?')},{info.get('y', '?')}) "
+                f"classes='{info.get('classes', '')}' parent='{info.get('parentClasses', '')}'"
+            )
+            logger.info(
+                f"  [EXPAND] Estrategia: {result.get('strategy', '?')} | "
+                f"Links antes: {result.get('before_count', '?')} | "
+                f"Links depois: {result.get('after_count', '?')} | "
+                f"Novos: {len(result.get('new_links', []))}"
+            )
+            
+            if result.get("expanded"):
+                logger.info(f"  [EXPAND] ✅ SUB-BALDES EXPANDIRAM! Novos links:")
+                for nl in result.get("new_links", []):
+                    logger.info(f"    NOVO: [{nl.get('tag', '?')}] ({nl.get('x', '?')},{nl.get('y', '?')}) | {nl.get('text', '?')}")
+            else:
+                logger.warning(f"  [EXPAND] ❌ Sub-baldes NAO expandiram com NENHUMA estrategia")
+                logger.info(f"  [EXPAND] Parent HTML (para debug): {result.get('parent_html', '')[:200]}")
+                logger.info(f"  [EXPAND] Grandparent HTML: {result.get('grandparent_html', '')[:200]}")
+                # Listar todos os links visíveis depois para diagnostico
+                for al in result.get("all_after", [])[:15]:
+                    logger.info(f"    LINK: [{al.get('tag', '?')}] ({al.get('x', '?')},{al.get('y', '?')}) | {al.get('text', '?')[:50]}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"  [EXPAND] Erro: {e}")
+            return {"clicked": False, "error": str(e)}
+
     async def _click_element_by_text_js(
         self, search_text: str, area: str = "all", prefer_tag: str = ""
     ) -> bool:
@@ -1939,113 +2165,98 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             else:
                 logger.info("  Tela de baldes ja visivel!")
 
-            # 3.2 Clicar no balde nivel 1 (com normalizacao de acentos)
+            # 3.2 Clicar no balde nivel 1 E EXPANDIR sub-baldes
+            # v6.3 REESCRITO: Usa _js_click_balde_expand (JS puro, 6 estrategias de click)
+            # que faz inventario de links antes/depois para detectar expansao.
+            # PROBLEMA v6.2: human_click (mouse Bezier) clicava no <a> mas o Angular
+            # event handler nao era disparado corretamente → sub-baldes nao expandiam.
             logger.info(f"Clicando no balde: '{nivel_1}'")
-            await self._diagnose_page_elements()  # v6.1: diagnostico ANTES de buscar balde
+            await self._diagnose_page_elements()  # diagnostico ANTES
             
             balde_clicked = False
+            sub_visible = False
             
-            # ESTRATEGIA 1: JS com prefer_tag="td" (baldes em tabela) abaixo da nav
-            balde_clicked = await self._click_element_by_text_js(
-                nivel_1, area="below_nav", prefer_tag="td"
-            )
+            # ESTRATEGIA PRINCIPAL (v6.3): JS click puro com 6 tipos de event dispatch
+            expand_result = await self._js_click_balde_expand(nivel_1)
             
-            # ESTRATEGIA 1b: JS com prefer_tag="a" (baldes como links) abaixo da nav
+            if expand_result.get("clicked"):
+                balde_clicked = True
+                if expand_result.get("expanded"):
+                    logger.info(f"  >>> Balde nivel 1 '{nivel_1}' expandido com sucesso!")
+                    sub_visible = await self._check_subbalde_visible(nivel_2)
+                else:
+                    logger.warning(f"  Balde clicado mas sub-baldes nao expandiram (tentando alternativas)")
+            
+            # FALLBACK 1: _click_element_by_text_js com prefer_tag="a" (JS busca + mouse click)
             if not balde_clicked:
-                logger.info(f"  Tentando com prefer_tag='a' abaixo da nav...")
+                logger.info(f"  Fallback 1: _click_element_by_text_js prefer_tag='a'...")
                 balde_clicked = await self._click_element_by_text_js(
                     nivel_1, area="below_nav", prefer_tag="a"
                 )
+                if balde_clicked:
+                    await asyncio.sleep(2)
+                    sub_visible = await self._check_subbalde_visible(nivel_2)
             
-            # ESTRATEGIA 2: JS sem filtro de area (mais amplo), td primeiro depois a
+            # FALLBACK 2: JS com prefer_tag="td" (baldes em tabela)
             if not balde_clicked:
-                logger.info(f"  Tentando busca JS sem filtro de area (td)...")
+                logger.info(f"  Fallback 2: _click_element_by_text_js prefer_tag='td'...")
                 balde_clicked = await self._click_element_by_text_js(
-                    nivel_1, area="all", prefer_tag="td"
+                    nivel_1, area="below_nav", prefer_tag="td"
                 )
+                if balde_clicked:
+                    await asyncio.sleep(2)
+                    sub_visible = await self._check_subbalde_visible(nivel_2)
             
+            # FALLBACK 3: Vision API
             if not balde_clicked:
-                logger.info(f"  Tentando busca JS sem filtro de area (a)...")
-                balde_clicked = await self._click_element_by_text_js(
-                    nivel_1, area="all", prefer_tag="a"
-                )
-            
-            # ESTRATEGIA 3: Seletores Playwright com variantes de acento
-            if not balde_clicked:
-                nivel_1_variants = [nivel_1]
-                accent_map = {"Credito": "Crédito", "credito": "crédito"}
-                for sem, com in accent_map.items():
-                    if sem in nivel_1 and com not in nivel_1:
-                        nivel_1_variants.append(nivel_1.replace(sem, com))
-                nivel_1_norm = unicodedata.normalize('NFD', nivel_1)
-                nivel_1_no_accent = ''.join(
-                    c for c in nivel_1_norm if unicodedata.category(c) != 'Mn'
-                )
-                if nivel_1_no_accent != nivel_1:
-                    nivel_1_variants.append(nivel_1_no_accent)
-                
-                logger.info(f"  Tentando seletores Playwright com variantes: {nivel_1_variants}")
-                for variant in nivel_1_variants:
-                    for sel_template in [
-                        "td:has-text('{}')",
-                        "span:has-text('{}')",
-                        "a:has-text('{}')",
-                    ]:
-                        sel = sel_template.format(variant)
-                        try:
-                            element = await self.page.query_selector(sel)
-                            if element and await element.is_visible():
-                                logger.info(f"  Encontrou balde via: {sel}")
-                                if self.anti:
-                                    await self.anti.human_click_element(self.page, sel)
-                                else:
-                                    await element.click()
-                                balde_clicked = True
-                                break
-                        except Exception:
-                            continue
-                    if balde_clicked:
-                        break
-
-            # ESTRATEGIA 4: Vision API especializada para baldes
-            if not balde_clicked:
-                logger.warning(f"  Todas estrategias falharam - tentando Vision para '{nivel_1}'")
+                logger.warning(f"  Fallback 3: Vision API para '{nivel_1}'...")
                 balde_clicked = await self._vision_find_and_click_balde(nivel_1)
+                if balde_clicked:
+                    await asyncio.sleep(2)
+                    sub_visible = await self._check_subbalde_visible(nivel_2)
 
             if not balde_clicked:
                 logger.error(f"Falha ao selecionar balde nivel 1: '{nivel_1}'")
                 await self._take_screenshot("balde_nivel1_failed")
                 await self._save_unknown_screen(
                     context=f"Falha ao selecionar balde nivel 1: '{nivel_1}'",
-                    details="4 estrategias tentadas: _click_element_by_text_js, "
-                            "Playwright click, _js_click_subbalde, Vision AI. Nenhuma funcionou."
+                    details="Estrategias tentadas: _js_click_balde_expand (6 tipos JS), "
+                            "_click_element_by_text_js (a, td), Vision AI. Nenhuma funcionou."
                 )
                 return False
             
             logger.info(f"  >>> Balde nivel 1 '{nivel_1}' clicado!")
             await self._take_screenshot("balde_nivel1_clicked")
 
-            # 3.3 (v5.9) Esperar sub-menu expandir E VERIFICAR
-            logger.info("Esperando sub-menu abrir...")
-            await asyncio.sleep(3)
+            # 3.3 (v6.3) Esperar sub-menu expandir E VERIFICAR
+            # Se ja expandiu no _js_click_balde_expand, pular para 3.4
+            if not sub_visible:
+                logger.info("Esperando sub-menu abrir...")
+                await asyncio.sleep(3)
+                
+                # Diagnostico apos expandir
+                await self._diagnose_page_elements()
+                await self._take_screenshot("balde_after_expand")
+                
+                sub_visible = await self._check_subbalde_visible(nivel_2)
             
-            # Diagnostico apos expandir
-            await self._diagnose_page_elements()
-            await self._take_screenshot("balde_after_expand")
-            
-            # (v5.9) VERIFICAR se sub-baldes realmente apareceram
-            # Buscar se o texto do nivel_2 existe em algum <a> visivel
-            sub_visible = await self._check_subbalde_visible(nivel_2)
             if not sub_visible:
                 logger.warning(f"  Sub-baldes NAO expandiram! '{nivel_2}' nao visivel.")
-                logger.info(f"  Re-tentando: clicar nivel 1 novamente...")
                 
+                # RETRY com varias estrategias para forcar expansao
                 for retry_expand in range(3):
-                    # Clicar nivel 1 de novo para expandir
-                    # Primeiro via JS (sem hover), depois via Playwright
-                    expand_clicked = await self._js_click_subbalde(nivel_1)
-                    if not expand_clicked:
-                        expand_clicked = await self._click_element_by_text_js(
+                    logger.info(f"  Re-tentativa {retry_expand + 1}/3 para expandir '{nivel_1}'...")
+                    
+                    # Alternar entre estrategias: JS expand → JS click subbalde → text_js
+                    if retry_expand == 0:
+                        # Tentar _js_click_balde_expand novamente (pode ter sido timing)
+                        await self._js_click_balde_expand(nivel_1)
+                    elif retry_expand == 1:
+                        # Tentar _js_click_subbalde no nivel_1 (funcao diferente)
+                        await self._js_click_subbalde(nivel_1)
+                    else:
+                        # Tentar click generico com prefer_tag="a"
+                        await self._click_element_by_text_js(
                             nivel_1, area="below_nav", prefer_tag="a"
                         )
                     
@@ -2057,6 +2268,39 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                         break
                     else:
                         logger.info(f"  Tentativa {retry_expand + 1}/3: sub-baldes ainda nao visiveis")
+                
+                # v6.3: Se AINDA nao expandiu, tentar scroll para baixo na sidebar
+                # pois os sub-baldes podem estar ocultos por scroll
+                if not sub_visible:
+                    logger.info("  Tentando scroll na sidebar para revelar sub-baldes...")
+                    try:
+                        await self.page.evaluate("""
+                            () => {
+                                // Encontrar container scrollavel da sidebar
+                                const sidebar = document.querySelector(
+                                    '.sidebar, .panel-body, .list-group, [class*="balde"], ' +
+                                    '[class*="base"], [class*="prospeccao"], [class*="menu-lateral"]'
+                                );
+                                if (sidebar) {
+                                    sidebar.scrollTop += 300;
+                                    return 'scrolled sidebar';
+                                }
+                                // Fallback: scroll na area principal da pagina
+                                const main = document.querySelector('main, .main-content, .content, #content');
+                                if (main) {
+                                    main.scrollTop += 300;
+                                    return 'scrolled main';
+                                }
+                                window.scrollBy(0, 300);
+                                return 'scrolled window';
+                            }
+                        """)
+                        await asyncio.sleep(2)
+                        sub_visible = await self._check_subbalde_visible(nivel_2)
+                        if sub_visible:
+                            logger.info("  Sub-baldes encontrados apos scroll!")
+                    except Exception as e:
+                        logger.debug(f"  Scroll falhou: {e}")
 
             # 3.4 Clicar no sub-balde
             # =====================================================
