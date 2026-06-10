@@ -6,15 +6,13 @@
   
   USO (Windows):
   ==============
-  cd agent_python
-  python run_agent.py
+  1. ExtratorCNC.exe (executavel compilado — recomendado)
+  2. python run_agent.py (direto com Python)
+  3. iniciar.bat (via batch file)
   
-  OU duplo-clique no setup_windows.bat (primeira vez)
-  OU duplo-clique no iniciar.bat (execucoes seguintes)
-  
-  PRE-REQUISITOS:
-  ===============
-  1. Python 3.11+ instalado
+  PRE-REQUISITOS (se rodar via Python):
+  =====================================
+  1. Python 3.10+ instalado
   2. pip install -r requirements.txt
   3. playwright install chromium
   4. Configurar .env com API key e credenciais
@@ -30,10 +28,27 @@ from datetime import datetime
 from pathlib import Path
 
 # =============================================================================
-# RESOLVER DIRETORIO BASE (funciona de qualquer lugar)
+# RESOLVER DIRETORIO BASE (funciona como .py E como .exe empacotado)
 # =============================================================================
-# BASE_DIR = pasta onde run_agent.py esta (agent_python/)
-BASE_DIR = Path(__file__).resolve().parent
+# Quando empacotado com PyInstaller:
+#   - sys._MEIPASS = pasta temporaria com arquivos internos
+#   - sys.executable = caminho do .exe
+#   - Precisamos usar pasta do .exe para .env, logs, screenshots
+# Quando rodando como .py:
+#   - __file__ = caminho do run_agent.py
+
+if getattr(sys, 'frozen', False):
+    # Rodando como .exe (PyInstaller)
+    # BASE_DIR = pasta onde o .exe esta
+    BASE_DIR = Path(sys.executable).resolve().parent
+    # INTERNAL_DIR = pasta temporaria com modulos empacotados
+    INTERNAL_DIR = Path(sys._MEIPASS)
+    # Adicionar INTERNAL_DIR ao path para imports funcionarem
+    sys.path.insert(0, str(INTERNAL_DIR))
+else:
+    # Rodando como .py normal
+    BASE_DIR = Path(__file__).resolve().parent
+    INTERNAL_DIR = BASE_DIR
 
 # Garantir que estamos no diretorio correto para imports
 os.chdir(BASE_DIR)
@@ -132,7 +147,7 @@ def print_banner():
  ║                                                              ║
  ║          EXTRATOR CNC - Agente de Ativacao de Leads          ║
  ║          Portal BMG (portalfranqueado.help.com.br)           ║
- ║          v6.4 - Popup killer BMG + expansao JS + browser protegido      ║
+ ║          v6.5 - Executavel Windows (.exe) + popup killer + JS expand    ║
  ║                                                              ║
  ╚══════════════════════════════════════════════════════════════╝
 """
