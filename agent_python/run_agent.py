@@ -384,19 +384,19 @@ class QueueLogHandler(logging.Handler):
 
 
 # =============================================================================
-# TELA 2: JANELA PRINCIPAL (logs + status + CONTROLE MANUAL)
+# TELA 2: JANELA PRINCIPAL (logs + controle + aba clientes)
 # =============================================================================
 class MainWindow:
     """
-    Dashboard com:
+    Dashboard v6.5d com:
     - Top bar: titulo + status
     - Cards de metricas
     - PAINEL DE CONTROLE com botoes de acao
-    - Area de logs em tempo real
-    - Bottom bar: timer + fechar
-    
-    O agente NUNCA fecha sozinho. Apos erro ou conclusao,
-    os botoes ficam disponiveis para retry.
+    - DUAS ABAS: Logs em tempo real + Clientes extraidos
+    - Exportar Excel dos clientes
+    - Modo AUTOMATICO por padrao (sessao completa ao iniciar)
+    - Botoes sempre disponiveis para intervencao manual
+    - NUNCA fecha sozinho
     """
     
     def __init__(self, config: dict, log_queue: queue.Queue, cmd_queue: queue.Queue):
@@ -405,19 +405,20 @@ class MainWindow:
         self.cmd_queue = cmd_queue
         self.running = False
         self.agent_thread = None
-        self._busy = False  # True enquanto um comando esta executando
+        self._busy = False
+        self._clients_data = []  # Lista de dicts com dados dos clientes
+        self._client_counter = 0  # Contador real de clientes
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v6.5d - Controle Manual")
+        self.root.title("Extrator CNC v6.5d")
         
-        w, h = 1050, 720
+        w, h = 1100, 750
         sx = (self.root.winfo_screenwidth() - w) // 2
         sy = (self.root.winfo_screenheight() - h) // 2
         self.root.geometry(f"{w}x{h}+{sx}+{sy}")
         self.root.configure(bg=BG)
-        self.root.minsize(800, 550)
+        self.root.minsize(850, 600)
         
-        # Icon
         try:
             for p in [BASE_DIR / "assets" / "icon.ico", INTERNAL_DIR / "assets" / "icon.ico"]:
                 if p.exists():
@@ -441,9 +442,9 @@ class MainWindow:
         tr = tk.Frame(top, bg=BG2)
         tr.pack(side="right", padx=16, pady=8)
         
-        self.lbl_status = tk.Label(tr, text="  AGUARDANDO  ",
+        self.lbl_status = tk.Label(tr, text="  AUTOMATICO  ",
                                    font=("Segoe UI", 11, "bold"), fg="#000",
-                                   bg=YELLOW, relief="flat", padx=8, pady=2)
+                                   bg=GREEN, relief="flat", padx=8, pady=2)
         self.lbl_status.pack(anchor="e")
         
         self.lbl_info = tk.Label(tr, text=f"Usuario: {config['username'][:8]}***",
@@ -454,13 +455,13 @@ class MainWindow:
         cards_frame = tk.Frame(self.root, bg=BG)
         cards_frame.pack(fill="x", padx=16, pady=(10, 6))
         
-        self.card_fase = self._card(cards_frame, "FASE", "Aguardando...")
-        self.card_cliente = self._card(cards_frame, "CLIENTE", "-")
+        self.card_fase = self._card(cards_frame, "FASE", "Iniciando...")
+        self.card_cliente = self._card(cards_frame, "CLIENTE", "0")
         self.card_total = self._card(cards_frame, "PROCESSADOS", "0")
         self.card_ok = self._card(cards_frame, "SUCESSO", "0")
         self.card_erro = self._card(cards_frame, "ERROS", "0")
         
-        # ====== AREA CENTRAL: CONTROLE (esquerda) + LOGS (direita) ======
+        # ====== AREA CENTRAL: CONTROLE (esquerda) + TABS (direita) ======
         center = tk.Frame(self.root, bg=BG)
         center.pack(fill="both", expand=True, padx=16, pady=(6, 8))
         
@@ -469,24 +470,23 @@ class MainWindow:
         ctrl_frame.pack(side="left", fill="y", padx=(0, 10))
         ctrl_frame.pack_propagate(False)
         
-        tk.Label(ctrl_frame, text="CONTROLE MANUAL",
+        tk.Label(ctrl_frame, text="CONTROLE",
                  font=("Segoe UI", 10, "bold"), fg=ACCENT, bg=BG2).pack(
             anchor="w", padx=12, pady=(12, 8))
         
-        # Botoes de acao — cada um envia um comando para a cmd_queue
         btn_defs = [
-            ("sessao",   "SESSAO COMPLETA", "#00c853", "Executa login + balde + processar tudo automaticamente"),
-            ("login",    "FAZER LOGIN",     "#2196f3", "Navega para o portal e faz login"),
-            ("pular",    "PULAR BIOMETRIA", "#ff9800", "Clica no botao 'Pular' da biometria"),
-            ("balde",    "SELECIONAR BALDE","#9c27b0", "Seleciona o balde configurado"),
-            ("processar","PROCESSAR CLIENTE","#4caf50", "Processa o cliente atual na tela"),
-            ("popup",    "FECHAR POPUPS",   "#f44336", "Tenta fechar todos os popups"),
-            ("recarregar","RECARREGAR PAG.", "#607d8b", "Recarrega a pagina do portal"),
-            ("screenshot","TIRAR SCREENSHOT","#795548", "Captura a tela atual"),
+            ("sessao",    "SESSAO COMPLETA", "#00c853"),
+            ("login",     "FAZER LOGIN",     "#2196f3"),
+            ("pular",     "PULAR BIOMETRIA", "#ff9800"),
+            ("balde",     "SELECIONAR BALDE","#9c27b0"),
+            ("processar", "PROCESSAR CLIENTE","#4caf50"),
+            ("popup",     "FECHAR POPUPS",   "#f44336"),
+            ("recarregar","RECARREGAR PAG.", "#607d8b"),
+            ("screenshot","TIRAR SCREENSHOT","#795548"),
         ]
         
         self.action_buttons = {}
-        for cmd_name, label, color, tooltip in btn_defs:
+        for cmd_name, label, color in btn_defs:
             btn = tk.Button(
                 ctrl_frame, text=f"  {label}  ",
                 font=("Segoe UI", 9, "bold"), bg=color, fg="#fff",
@@ -494,38 +494,56 @@ class MainWindow:
                 activebackground=color,
                 command=lambda c=cmd_name: self._send_command(c)
             )
-            btn.pack(fill="x", padx=12, pady=3, ipady=4)
+            btn.pack(fill="x", padx=12, pady=2, ipady=3)
             self.action_buttons[cmd_name] = btn
-            
-            # Tooltip simples via bind
-            btn.bind("<Enter>", lambda e, t=tooltip: self._show_tooltip(e, t))
-            btn.bind("<Leave>", lambda e: self._hide_tooltip())
         
-        # Separador visual
-        tk.Frame(ctrl_frame, bg="#3a3f5a", height=1).pack(fill="x", padx=12, pady=8)
+        tk.Frame(ctrl_frame, bg="#3a3f5a", height=1).pack(fill="x", padx=12, pady=6)
         
-        # Status do comando
-        self.lbl_cmd_status = tk.Label(ctrl_frame, text="Pronto para comandos",
+        # Botao Exportar Excel
+        self.btn_export = tk.Button(
+            ctrl_frame, text="  EXPORTAR EXCEL  ",
+            font=("Segoe UI", 9, "bold"), bg="#ff6f00", fg="#fff",
+            relief="flat", cursor="hand2", anchor="w",
+            command=self._export_excel
+        )
+        self.btn_export.pack(fill="x", padx=12, pady=2, ipady=3)
+        
+        tk.Frame(ctrl_frame, bg="#3a3f5a", height=1).pack(fill="x", padx=12, pady=6)
+        
+        self.lbl_cmd_status = tk.Label(ctrl_frame, text="Modo automatico ativado",
                                         font=("Segoe UI", 8), fg=FG2, bg=BG2,
                                         wraplength=176, justify="left")
         self.lbl_cmd_status.pack(anchor="w", padx=12)
         
-        # Tooltip label (hidden by default)
-        self._tooltip_label = None
+        # --- ABAS: LOGS + CLIENTES (direita) ---
+        right_frame = tk.Frame(center, bg=BG)
+        right_frame.pack(side="right", fill="both", expand=True)
         
-        # --- LOGS (direita) ---
-        log_frame = tk.Frame(center, bg=BG)
-        log_frame.pack(side="right", fill="both", expand=True)
+        # Tab buttons
+        tab_bar = tk.Frame(right_frame, bg=BG)
+        tab_bar.pack(fill="x")
         
-        tk.Label(log_frame, text="LOGS EM TEMPO REAL",
-                 font=("Segoe UI", 9, "bold"), fg=ACCENT, bg=BG).pack(anchor="w")
+        self.tab_logs_btn = tk.Button(tab_bar, text="  LOGS  ", font=("Segoe UI", 9, "bold"),
+                                       bg=ACCENT, fg="#000", relief="flat", cursor="hand2",
+                                       command=lambda: self._switch_tab("logs"))
+        self.tab_logs_btn.pack(side="left", padx=(0, 2))
+        
+        self.tab_clients_btn = tk.Button(tab_bar, text="  CLIENTES (0)  ",
+                                          font=("Segoe UI", 9, "bold"),
+                                          bg=BG3, fg=FG2, relief="flat", cursor="hand2",
+                                          command=lambda: self._switch_tab("clients"))
+        self.tab_clients_btn.pack(side="left")
+        
+        # Tab: LOGS
+        self.tab_logs = tk.Frame(right_frame, bg=BG)
+        self.tab_logs.pack(fill="both", expand=True, pady=(4, 0))
         
         self.log_text = scrolledtext.ScrolledText(
-            log_frame, font=("Consolas", 9), bg="#0a0d1a", fg="#70789a",
+            self.tab_logs, font=("Consolas", 9), bg="#0a0d1a", fg="#70789a",
             insertbackground=FG, relief="flat", highlightthickness=1,
             highlightbackground="#252b4a", wrap="word", state="disabled"
         )
-        self.log_text.pack(fill="both", expand=True, pady=(4, 0))
+        self.log_text.pack(fill="both", expand=True)
         
         self.log_text.tag_configure("INFO", foreground="#70a0d0")
         self.log_text.tag_configure("WARNING", foreground=ORANGE)
@@ -534,6 +552,42 @@ class MainWindow:
         self.log_text.tag_configure("SUCCESS", foreground=GREEN)
         self.log_text.tag_configure("PHASE", foreground=ACCENT, font=("Consolas", 10, "bold"))
         self.log_text.tag_configure("CMD", foreground="#e040fb", font=("Consolas", 9, "bold"))
+        
+        # Tab: CLIENTES (hidden initially)
+        self.tab_clients = tk.Frame(right_frame, bg=BG)
+        
+        # Treeview (tabela) para clientes
+        cols = ("num", "cpf", "nome", "status", "produtos", "valores")
+        self.client_tree = ttk.Treeview(self.tab_clients, columns=cols, show="headings",
+                                         height=20)
+        self.client_tree.heading("num", text="#")
+        self.client_tree.heading("cpf", text="CPF")
+        self.client_tree.heading("nome", text="Nome")
+        self.client_tree.heading("status", text="Status")
+        self.client_tree.heading("produtos", text="Produtos")
+        self.client_tree.heading("valores", text="Valores")
+        
+        self.client_tree.column("num", width=40, anchor="center")
+        self.client_tree.column("cpf", width=130)
+        self.client_tree.column("nome", width=200)
+        self.client_tree.column("status", width=80, anchor="center")
+        self.client_tree.column("produtos", width=200)
+        self.client_tree.column("valores", width=200)
+        
+        # Style for dark theme
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("Treeview", background="#0a0d1a", foreground=FG,
+                        fieldbackground="#0a0d1a", font=("Consolas", 9))
+        style.configure("Treeview.Heading", background=BG3, foreground=ACCENT,
+                        font=("Segoe UI", 9, "bold"))
+        style.map("Treeview", background=[("selected", "#2a3050")])
+        
+        scrollbar = ttk.Scrollbar(self.tab_clients, orient="vertical",
+                                   command=self.client_tree.yview)
+        self.client_tree.configure(yscrollcommand=scrollbar.set)
+        self.client_tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
         
         # ====== BOTTOM BAR ======
         bot = tk.Frame(self.root, bg=BG2, height=50)
@@ -573,6 +627,125 @@ class MainWindow:
     def _hide_tooltip(self):
         if not self._busy:
             self.lbl_cmd_status.configure(text="Pronto para comandos")
+    
+    # ---- METODOS DE ABA (TAB) ----
+    
+    def _switch_tab(self, tab_name):
+        """Alterna entre aba LOGS e CLIENTES."""
+        if tab_name == "logs":
+            self.tab_clients.pack_forget()
+            self.tab_logs.pack(fill="both", expand=True, pady=(4, 0))
+            self.tab_logs_btn.configure(bg=ACCENT, fg="#000")
+            self.tab_clients_btn.configure(bg=BG3, fg=FG2)
+        elif tab_name == "clients":
+            self.tab_logs.pack_forget()
+            self.tab_clients.pack(fill="both", expand=True, pady=(4, 0))
+            self.tab_clients_btn.configure(bg=ACCENT, fg="#000")
+            self.tab_logs_btn.configure(bg=BG3, fg=FG2)
+    
+    def _add_client_row(self, data):
+        """Adiciona linha na tabela de clientes e na lista interna."""
+        self._client_counter += 1
+        
+        # Extrair dados do dict
+        cpf = data.get("cpf", "-")
+        nome = data.get("nome", "-")
+        status = data.get("status", "-")
+        
+        # Montar produtos e valores como strings
+        produtos_list = data.get("produtos", [])
+        if isinstance(produtos_list, list):
+            prod_names = []
+            prod_values = []
+            for p in produtos_list:
+                if isinstance(p, dict):
+                    prod_names.append(p.get("nome", p.get("name", "-")))
+                    val = p.get("valor_formatado", p.get("value", "-"))
+                    prod_values.append(str(val))
+                elif isinstance(p, str):
+                    prod_names.append(p)
+            produtos_str = "; ".join(prod_names) if prod_names else str(produtos_list)
+            valores_str = "; ".join(prod_values) if prod_values else "-"
+        else:
+            produtos_str = str(produtos_list)
+            valores_str = "-"
+        
+        # Inserir na Treeview
+        row_vals = (str(self._client_counter), cpf, nome, status, produtos_str, valores_str)
+        tag = "ok" if status in ("simulated", "sucesso", "success") else "err"
+        self.client_tree.insert("", "end", values=row_vals, tags=(tag,))
+        self.client_tree.tag_configure("ok", foreground=GREEN)
+        self.client_tree.tag_configure("err", foreground=ORANGE)
+        
+        # Guardar na lista interna
+        self._clients_data.append({
+            "num": self._client_counter,
+            "cpf": cpf, "nome": nome, "status": status,
+            "produtos": produtos_str, "valores": valores_str,
+        })
+        
+        # Atualizar card CLIENTE e botao da aba
+        self.card_cliente.configure(text=str(self._client_counter))
+        self.tab_clients_btn.configure(text=f"  CLIENTES ({self._client_counter})  ")
+    
+    def _export_excel(self):
+        """Exporta dados dos clientes para Excel (.xlsx)."""
+        if not self._clients_data:
+            messagebox.showinfo("Exportar", "Nenhum cliente para exportar.")
+            return
+        
+        try:
+            fp = filedialog.asksaveasfilename(
+                title="Salvar Excel",
+                defaultextension=".xlsx",
+                initialfile=f"clientes_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+                filetypes=[("Excel", "*.xlsx"), ("Todos", "*.*")]
+            )
+            if not fp:
+                return
+            
+            try:
+                import openpyxl
+            except ImportError:
+                messagebox.showerror("Erro", "Pacote openpyxl nao encontrado.\nInstale: pip install openpyxl")
+                return
+            
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Clientes"
+            
+            # Header
+            headers = ["#", "CPF", "Nome", "Status", "Produtos", "Valores"]
+            for col, h in enumerate(headers, 1):
+                cell = ws.cell(row=1, column=col, value=h)
+                cell.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
+                cell.fill = openpyxl.styles.PatternFill(start_color="2196F3",
+                                                         end_color="2196F3",
+                                                         fill_type="solid")
+            
+            # Dados
+            for i, cli in enumerate(self._clients_data, 2):
+                ws.cell(row=i, column=1, value=cli["num"])
+                ws.cell(row=i, column=2, value=cli["cpf"])
+                ws.cell(row=i, column=3, value=cli["nome"])
+                ws.cell(row=i, column=4, value=cli["status"])
+                ws.cell(row=i, column=5, value=cli["produtos"])
+                ws.cell(row=i, column=6, value=cli["valores"])
+            
+            # Ajustar larguras
+            ws.column_dimensions['A'].width = 6
+            ws.column_dimensions['B'].width = 18
+            ws.column_dimensions['C'].width = 30
+            ws.column_dimensions['D'].width = 14
+            ws.column_dimensions['E'].width = 40
+            ws.column_dimensions['F'].width = 40
+            
+            wb.save(fp)
+            self._append_log(f">>> Excel exportado: {fp}", "SUCCESS")
+            messagebox.showinfo("Exportar", f"Arquivo salvo com sucesso!\n{fp}")
+        except Exception as e:
+            self._append_log(f">>> Erro ao exportar Excel: {e}", "ERROR")
+            messagebox.showerror("Erro", f"Erro ao exportar:\n{e}")
     
     def _send_command(self, cmd_name):
         """Envia comando para a thread do agente."""
@@ -638,6 +811,15 @@ class MainWindow:
                     
                     self._append_log(text, tag)
                     self._parse_log_for_cards(text)
+                    
+                    # (v6.5d) Detectar ClientResult em logs para captura
+                    if "ClientResult(" in text:
+                        try:
+                            parsed = _parse_client_result_str(text)
+                            if parsed and parsed.get("cpf", "-") != "-":
+                                self._add_client_row(parsed)
+                        except Exception:
+                            pass
                 
                 elif msg_type == "cmd_done":
                     # Comando concluido com sucesso
@@ -649,6 +831,17 @@ class MainWindow:
                 
                 elif msg_type == "status":
                     self._set_status(text, level)
+                
+                elif msg_type == "client_data":
+                    # Dados de um cliente processado
+                    try:
+                        if isinstance(text, dict):
+                            self._add_client_row(text)
+                        elif isinstance(text, str):
+                            # Tentar parsear string como resultado
+                            self._add_client_row({"cpf": text, "nome": "-", "status": "-", "produtos": []})
+                    except Exception:
+                        pass
                 
                 elif msg_type == "nav_status":
                     self.lbl_nav_status.configure(text=f"Navegador: {text}")
@@ -665,6 +858,7 @@ class MainWindow:
     def _parse_log_for_cards(self, text):
         tl = text.lower()
         
+        # ---- FASE ----
         if "fase 1" in tl or ("login" in tl and "iniciando" in tl):
             self.card_fase.configure(text="Login")
             self.lbl_status.configure(text="  LOGIN  ", bg=YELLOW)
@@ -676,6 +870,7 @@ class MainWindow:
             self.card_fase.configure(text="Processando")
             self.lbl_status.configure(text="  EXECUTANDO  ", bg=GREEN)
         
+        # ---- CLIENTE (formato "cliente X/Y") ----
         if "cliente " in tl and "/" in text:
             try:
                 for part in text.split():
@@ -687,6 +882,16 @@ class MainWindow:
             except Exception:
                 pass
         
+        # ---- CLIENTE PROCESSADO (fix v6.5d) ----
+        # Detecta "Cliente processado em Xs" nos logs
+        if "cliente processado" in tl:
+            try:
+                cur_total = int(self.card_total.cget("text") or "0")
+                self.card_total.configure(text=str(cur_total + 1))
+            except Exception:
+                self.card_total.configure(text="1")
+        
+        # ---- SUCESSO (varios formatos) ----
         if "sucesso:" in tl:
             try:
                 for part in text.split():
@@ -696,13 +901,31 @@ class MainWindow:
             except Exception:
                 pass
         
+        # Detectar status simulated / success como sucesso
+        if ("status: simulated" in tl or "status: success" in tl or
+                "desistencia confirmada" in tl):
+            try:
+                cur_ok = int(self.card_ok.cget("text") or "0")
+                self.card_ok.configure(text=str(cur_ok + 1))
+            except Exception:
+                self.card_ok.configure(text="1")
+        
+        # ---- ERROS ----
         if "erro" in tl and ("encontrado" in tl or "fatal" in tl or "credenciais" in tl):
             try:
-                cur = int(self.card_erro.cget("text"))
+                cur = int(self.card_erro.cget("text") or "0")
                 self.card_erro.configure(text=str(cur + 1))
             except Exception:
                 self.card_erro.configure(text="1")
         
+        if "status: error" in tl or "status: failed" in tl:
+            try:
+                cur = int(self.card_erro.cget("text") or "0")
+                self.card_erro.configure(text=str(cur + 1))
+            except Exception:
+                self.card_erro.configure(text="1")
+        
+        # ---- CONCLUSAO ----
         if "resumo da sessao" in tl or "resumo:" in tl:
             self.card_fase.configure(text="Concluido")
             self.lbl_status.configure(text="  CONCLUIDO  ", bg=GREEN)
@@ -756,6 +979,85 @@ class MainWindow:
     
     def run(self):
         self.root.mainloop()
+
+
+# =============================================================================
+# HELPER: Extrair e enviar dados de cliente para GUI
+# =============================================================================
+def _send_client_data(result, log_queue, logger):
+    """Extrai dados de um ClientResult e envia para a GUI via fila."""
+    try:
+        if result is None:
+            return
+        
+        client_dict = {}
+        
+        # result pode ser ClientResult (object) ou dict ou string
+        if hasattr(result, 'cpf'):
+            # ClientResult object
+            client_dict = {
+                "cpf": getattr(result, 'cpf', '-'),
+                "nome": getattr(result, 'nome', '-'),
+                "status": getattr(result, 'status', '-'),
+                "produtos": [],
+            }
+            # Extrair produtos
+            prods = getattr(result, 'produtos', []) or []
+            for p in prods:
+                if hasattr(p, 'nome'):
+                    client_dict["produtos"].append({
+                        "nome": getattr(p, 'nome', getattr(p, 'name', '-')),
+                        "valor_formatado": getattr(p, 'valor_formatado', getattr(p, 'value', '-')),
+                    })
+                elif isinstance(p, dict):
+                    client_dict["produtos"].append(p)
+        elif isinstance(result, dict):
+            client_dict = {
+                "cpf": result.get("cpf", "-"),
+                "nome": result.get("nome", result.get("name", "-")),
+                "status": result.get("status", "-"),
+                "produtos": result.get("produtos", result.get("products", [])),
+            }
+        elif isinstance(result, str):
+            # Tentar parsear de string de log
+            # "ClientResult(success=True, cpf='706.430.917-34', nome='EDSON...', ...)"
+            client_dict = _parse_client_result_str(result)
+        else:
+            return
+        
+        if client_dict and client_dict.get("cpf", "-") != "-":
+            log_queue.put(("client_data", 0, client_dict))
+    except Exception as e:
+        if logger:
+            logger.warning(f"Erro ao enviar dados do cliente para GUI: {e}")
+
+
+def _parse_client_result_str(text):
+    """Tenta extrair CPF, nome, status de uma string de ClientResult."""
+    import re
+    result = {"cpf": "-", "nome": "-", "status": "-", "produtos": []}
+    
+    # cpf='706.430.917-34'
+    cpf_m = re.search(r"cpf='([^']+)'", text)
+    if cpf_m:
+        result["cpf"] = cpf_m.group(1)
+    
+    # nome='EDSON ALMEIDA GOMES'
+    nome_m = re.search(r"nome='([^']+)'", text)
+    if nome_m:
+        result["nome"] = nome_m.group(1)
+    
+    # status='simulated'
+    status_m = re.search(r"status='([^']+)'", text)
+    if status_m:
+        result["status"] = status_m.group(1)
+    
+    # Extrair produtos do texto (simplificado)
+    prod_matches = re.findall(r"ProductInfo\(nome='([^']*)'.*?valor_formatado='([^']*)'", text)
+    for pname, pval in prod_matches:
+        result["produtos"].append({"nome": pname, "valor_formatado": pval})
+    
+    return result
 
 
 # =============================================================================
@@ -883,9 +1185,15 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             main_window.running = True
             
             logger.info("=" * 55)
-            logger.info("  PRONTO — Use os botoes para controlar o agente")
+            logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica...")
             logger.info("=" * 55)
-            log_queue.put(("cmd_done", 0, "Navegador pronto. Escolha um comando."))
+            log_queue.put(("cmd_done", 0, "Navegador pronto. Iniciando modo automatico..."))
+            
+            # (v6.5d) AUTO-START: Envia comando sessao automaticamente
+            import time
+            time.sleep(2)  # Pequena pausa para GUI estabilizar
+            cmd_queue.put("sessao")
+            logger.info(">>> MODO AUTOMATICO: sessao completa iniciada automaticamente")
             
         except Exception as e:
             logger.critical(f"Erro ao iniciar navegador: {e}")
@@ -957,6 +1265,8 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                 elif cmd == "processar":
                     try:
                         result = await flow.process_current_client()
+                        # (v6.5d) Enviar dados do cliente para GUI
+                        _send_client_data(result, log_queue, logger)
                         log_queue.put(("cmd_done", 0, f"Cliente processado: {result}"))
                     except Exception as e:
                         logger.error(f"Erro processar cliente: {e}")
@@ -1002,11 +1312,19 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                         logger.info("=" * 55)
                         logger.info("  SESSAO COMPLETA — Modo automatico")
                         logger.info("=" * 55)
+                        log_queue.put(("status", 1, "EXECUTANDO"))
+                        
                         summary = await flow.execute_full_session(
                             nivel_1=config["balde_nivel_1"],
                             nivel_2=config["balde_nivel_2"],
                             max_clients=config["max_clients"],
                         )
+                        
+                        # (v6.5d) Extrair dados dos clientes do summary
+                        client_results = summary.get("client_results", [])
+                        for cr in client_results:
+                            _send_client_data(cr, log_queue, logger)
+                        
                         resume = (
                             f"Processados: {summary.get('total_processed', 0)} | "
                             f"Sucesso: {summary.get('success', 0)} | "

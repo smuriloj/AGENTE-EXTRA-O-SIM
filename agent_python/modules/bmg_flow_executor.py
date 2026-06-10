@@ -2608,6 +2608,13 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             logger.info("4.5 Aguardando resultado da simulacao...")
             await asyncio.sleep(5)
             
+            # (v6.5d) POPUP BENEFICIOS — aparece quando cliente tem multiplos beneficios INSS
+            # Deve clicar "Selecionar" no beneficio com maior Renda Bruta
+            beneficios_handled = await self._handle_beneficios_popup()
+            if beneficios_handled:
+                logger.info("  Popup Beneficios tratado — aguardando simulacao continuar...")
+                await asyncio.sleep(5)  # Esperar simulacao reprocessar com beneficio selecionado
+            
             # Fechar popups que podem aparecer apos simular
             # (ex: "Atencao: prova de vida", "Cliente vulneravel")
             await self._close_bmg_known_popups()  # v6.4: JS direto primeiro
@@ -2629,7 +2636,9 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                     sim_complete = True
                     logger.info(f"  Simulacao completa! (apos {(wait+1)*3}s)")
                     break
-                # Fechar popups que aparecem durante simulacao
+                # (v6.5d) Verificar popup Beneficios durante espera
+                await self._handle_beneficios_popup()
+                # Fechar outros popups que aparecem durante simulacao
                 await self._close_all_popups()
                 await asyncio.sleep(3)
             
@@ -2951,6 +2960,144 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
         except Exception as e:
             logger.debug(f"  [BMG-POPUP] Erro: {e}")
             return 0
+
+    async def _handle_beneficios_popup(self) -> bool:
+        """(v6.5d) Detecta e trata o popup 'Benefícios' que aparece apos simular.
+        
+        Este popup mostra 1 ou mais benefícios do cliente (INSS).
+        Cada um tem: Matrícula, Entidade, Renda Bruta, Base de Cálculo, 
+        Empréstimos Consignados, e um botão 'Selecionar'.
+        
+        ESTRATEGIA: Clicar 'Selecionar' no benefício com MAIOR Renda Bruta.
+        Se todos tem Renda Bruta 0, clicar no primeiro.
+        
+        Returns:
+            True se encontrou e tratou o popup, False caso contrario
+        """
+        try:
+            result = await self.page.evaluate("""
+                () => {
+                    // Verificar se existe modal de Beneficios visivel
+                    const modals = document.querySelectorAll(
+                        '.modal.show, .modal[style*="display: block"], [role="dialog"]'
+                    );
+                    
+                    for (const modal of modals) {
+                        const modalText = (modal.innerText || '').toLowerCase();
+                        
+                        // Detectar especificamente o popup de Beneficios
+                        if (!modalText.includes('benefício') && 
+                            !modalText.includes('beneficio') &&
+                            !modalText.includes('benefícios') &&
+                            !modalText.includes('beneficios') &&
+                            !modalText.includes('matrícula') &&
+                            !modalText.includes('matricula:')) continue;
+                        
+                        // Verificar se tem botoes "Selecionar"
+                        const selecionarBtns = [];
+                        const allButtons = modal.querySelectorAll('button, input[type="button"], a.btn');
+                        
+                        for (const btn of allButtons) {
+                            const btnText = (btn.textContent || btn.value || '').trim().toLowerCase();
+                            if (btnText === 'selecionar' || btnText.includes('selecionar')) {
+                                const rect = btn.getBoundingClientRect();
+                                if (rect.width > 0 && rect.height > 0) {
+                                    // Buscar Renda Bruta associada a este beneficio
+                                    // Navegar para cima ate encontrar o card/container do beneficio
+                                    let container = btn.closest('.card, .panel, .col, [class*="beneficio"], [class*="mat-card"]');
+                                    if (!container) {
+                                        // Fallback: pegar o parent mais proximo que tem Renda Bruta
+                                        container = btn.parentElement;
+                                        for (let i = 0; i < 8 && container; i++) {
+                                            if ((container.innerText || '').includes('Renda Bruta')) break;
+                                            container = container.parentElement;
+                                        }
+                                    }
+                                    
+                                    let rendaBruta = 0;
+                                    if (container) {
+                                        const containerText = container.innerText || '';
+                                        const rendaMatch = containerText.match(/Renda\\s*Bruta[:\\s]*([\\d.,]+)/i);
+                                        if (rendaMatch) {
+                                            // Converter "3.852,29" para numero float
+                                            rendaBruta = parseFloat(
+                                                rendaMatch[1].replace(/\\./g, '').replace(',', '.')
+                                            ) || 0;
+                                        }
+                                    }
+                                    
+                                    selecionarBtns.push({
+                                        btn: btn,
+                                        rendaBruta: rendaBruta,
+                                        text: (container ? container.innerText : '').substring(0, 100)
+                                    });
+                                }
+                            }
+                        }
+                        
+                        if (selecionarBtns.length === 0) continue;
+                        
+                        // Ordenar por Renda Bruta (maior primeiro)
+                        selecionarBtns.sort((a, b) => b.rendaBruta - a.rendaBruta);
+                        
+                        // Clicar no melhor (maior Renda Bruta)
+                        const best = selecionarBtns[0];
+                        best.btn.click();
+                        
+                        return {
+                            found: true,
+                            total: selecionarBtns.length,
+                            selected_renda: best.rendaBruta,
+                            all_rendas: selecionarBtns.map(b => b.rendaBruta)
+                        };
+                    }
+                    
+                    // Fallback: verificar pelo texto "Beneficios" como titulo/header
+                    const headers = document.querySelectorAll('h1, h2, h3, h4, h5, .modal-title, .modal-header');
+                    for (const h of headers) {
+                        const ht = (h.textContent || '').trim().toLowerCase();
+                        if (ht.includes('benefício') || ht.includes('beneficio') ||
+                            ht.includes('benefícios') || ht.includes('beneficios')) {
+                            // Encontrou header, buscar botoes Selecionar no mesmo modal
+                            let modalContainer = h.closest('.modal, [role="dialog"], .modal-content');
+                            if (!modalContainer) modalContainer = h.parentElement?.parentElement?.parentElement;
+                            
+                            if (modalContainer) {
+                                const btns = modalContainer.querySelectorAll('button, input[type="button"]');
+                                for (const btn of btns) {
+                                    const bt = (btn.textContent || btn.value || '').trim().toLowerCase();
+                                    if (bt === 'selecionar' || bt.includes('selecionar')) {
+                                        const rect = btn.getBoundingClientRect();
+                                        if (rect.width > 0 && rect.height > 0) {
+                                            btn.click();
+                                            return { found: true, total: 1, selected_renda: -1, all_rendas: [-1] };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    
+                    return { found: false };
+                }
+            """)
+            
+            if result and result.get("found"):
+                total = result.get("total", 1)
+                renda = result.get("selected_renda", 0)
+                all_rendas = result.get("all_rendas", [])
+                logger.info(f"  [BENEFICIOS] Popup detectado com {total} beneficio(s)")
+                logger.info(f"  [BENEFICIOS] Rendas: {all_rendas}")
+                logger.info(f"  [BENEFICIOS] Selecionado: Renda Bruta R$ {renda:,.2f}" if renda > 0 
+                           else "  [BENEFICIOS] Selecionado: primeiro disponivel")
+                await asyncio.sleep(2)  # Esperar pagina carregar apos selecionar
+                return True
+            
+            return False
+            
+        except Exception as e:
+            logger.debug(f"  [BENEFICIOS] Erro: {e}")
+            return False
 
     async def _close_all_popups(self) -> int:
         """Fecha todos os popups usando 7 estrategias escalonadas.
