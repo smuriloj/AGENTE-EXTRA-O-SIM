@@ -1,27 +1,57 @@
 ================================================================
-  EXTRATOR CNC v6.5 - EXECUTAVEL STANDALONE
+  EXTRATOR CNC v6.5c - 100% GUI DESKTOP (ZERO CONSOLE)
 ================================================================
 
-  100% autonomo. Clicou, rodou.
-  NAO precisa de Python, NAO precisa instalar nada.
+  Interface grafica completa. NENHUMA janela CMD aparece.
+  Tela de login + dashboard com logs em tempo real.
 
 ================================================================
 
-  GERAR O .EXE (no seu PC com Python):
-  =====================================
+  COMO INICIAR (3 opcoes, em ordem de preferencia):
+  ==================================================
+
+  OPCAO 1 (RECOMENDADA): Duplo-clique em  iniciar.vbs
+    -> Abre SOMENTE a GUI. Zero CMD. Zero terminal.
+
+  OPCAO 2: Duplo-clique em  iniciar_gui.pyw
+    -> Mesmo resultado. Usa pythonw (Python sem console).
+
+  OPCAO 3 (legado): Duplo-clique em  iniciar.bat
+    -> Funciona mas mostra uma janelinha CMD atras.
+    -> Use apenas se as opcoes 1 e 2 nao funcionarem.
+
+================================================================
+
+  O QUE ACONTECE AO INICIAR:
+  ===========================
+
+  TELA 1 — LOGIN
+    - CPF, Senha, API Key
+    - Caminho do BALDES.xlsx
+    - Balde nivel 1 e 2
+    - Limites (max clientes, sessao)
+    - Auto-carrega do .env
+    - Clique "INICIAR AGENTE" para comecar
+
+  TELA 2 — DASHBOARD AO VIVO
+    - 5 cards: FASE, CLIENTE, PROCESSADOS, SUCESSO, ERROS
+    - Logs coloridos em tempo real
+    - Timer de tempo decorrido
+    - Botao PARAR AGENTE / FECHAR
+    - Status com badge colorido
+
+================================================================
+
+  GERAR O .EXE (opcional - no seu PC com Python):
+  ================================================
 
   1. Duplo-clique em  build_exe.bat
   2. Espere 5-8 minutos
   3. A pasta  dist\ExtratorCNC\  abre automaticamente
   4. Dentro dela tem o  ExtratorCNC.exe
 
-  O build_exe.bat faz TUDO sozinho:
-  - Instala PyInstaller
-  - Instala dependencias
-  - Instala Chromium
-  - Compila o .exe
-  - Copia o Chromium para dentro da pasta do .exe
-  - Copia o .env
+  O .exe ja abre direto na GUI (console=False).
+  Nenhuma janela CMD aparece.
 
 ================================================================
 
@@ -29,9 +59,9 @@
   =============
 
   1. Abra a pasta  dist\ExtratorCNC\
-  2. (Opcional) Edite o .env com suas credenciais
-  3. Duplo-clique em  ExtratorCNC.exe
-  4. PRONTO!
+  2. Duplo-clique em  ExtratorCNC.exe
+  3. Tela de login aparece -> preencha -> INICIAR
+  4. Dashboard de operacao aparece com logs ao vivo
 
 ================================================================
 
@@ -42,58 +72,55 @@
   2. No outro PC, duplo-clique em  ExtratorCNC.exe
   3. Funciona em qualquer Windows 10/11 sem instalar NADA
 
-  A pasta contem TUDO que precisa:
-    ExtratorCNC.exe       <- O executavel
-    chromium-browser\     <- Navegador embutido (nao precisa Chrome)
-    .env                  <- Configuracao
-    _internal\            <- Modulos Python (nao mexa)
-
 ================================================================
 
   ESTRUTURA DA PASTA:
   ===================
 
-  dist\ExtratorCNC\
-    ExtratorCNC.exe         <- CLIQUE AQUI para iniciar
-    .env                    <- Credenciais BMG + OpenAI
-    .env.example            <- Template de configuracao
-    chromium-browser\       <- Navegador (nao precisa ter Chrome)
-      chromium\
-        chrome-win\
-          chrome.exe        <- Chromium embutido
-    _internal\              <- Python empacotado (nao mexa)
+  ExtratorCNC\
+    iniciar.vbs             <- CLIQUE AQUI (sem CMD)
+    iniciar_gui.pyw         <- Alternativa (sem CMD)
+    iniciar.bat             <- Legado (mostra CMD)
+    run_agent.py            <- Codigo principal
+    .env                    <- Credenciais (auto-gerado pela GUI)
+    .env.example            <- Template
+    assets\
+      icon.ico              <- Icone do app
+      icon.png              <- Icone grande
+    modules\                <- Modulos do agente
+    core\                   <- Core do agente
+    rules\                  <- Motor de regras
     logs\                   <- Logs de cada sessao
     screenshots\            <- Capturas de tela
+
+  Apos build_exe.bat:
+  dist\ExtratorCNC\
+    ExtratorCNC.exe         <- Executavel standalone
+    chromium-browser\       <- Navegador embutido
+    _internal\              <- Python empacotado
 
 ================================================================
 
   SOLUCAO DE PROBLEMAS:
   =====================
 
-  1. "Chromium nao encontrado":
-     -> Re-gere com build_exe.bat
-     -> Ou copie a pasta chromium-browser\ manualmente
+  1. "janela CMD aparece atras da GUI":
+     -> Use iniciar.vbs ou iniciar_gui.pyw em vez de iniciar.bat
 
-  2. "Antivirus bloqueou":
+  2. "Chromium nao encontrado":
+     -> Re-gere com build_exe.bat
+     -> Ou instale: python -m playwright install chromium
+
+  3. "Antivirus bloqueou":
      -> Adicione ExtratorCNC.exe como excecao
      -> E seguro — falso positivo do PyInstaller
 
-  3. ".env nao encontrado":
-     -> Copie .env.example para .env
-     -> Edite com suas credenciais
+  4. "Credenciais Invalidas":
+     -> Verifique CPF e senha na tela de login
+     -> Tente fazer login manual no portal para confirmar
 
-  4. Agente nao inicia:
-     -> Verifique se o .env tem as credenciais corretas
-     -> Tente rodar pelo metodo antigo: python run_agent.py
-
-================================================================
-
-  ALTERNATIVA (sem compilar .exe):
-  ================================
-
-  Se preferir usar sem compilar:
-  1. Tenha Python 3.10+ instalado
-  2. Execute  setup_windows.bat  (primeira vez)
-  3. Execute  iniciar.bat  (sempre)
+  5. Agente nao inicia:
+     -> Verifique se Python esta instalado
+     -> Execute: pip install -r requirements.txt
 
 ================================================================
