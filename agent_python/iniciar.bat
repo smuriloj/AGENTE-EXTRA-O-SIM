@@ -4,10 +4,10 @@ title EXTRATOR CNC - Agente de Ativacao
 color 0E
 
 echo.
-echo  ========================================
-echo   EXTRATOR CNC v6.5 - Agente de Ativacao
-echo  ========================================
-echo  (Ctrl+C para parar)
+echo  ============================================
+echo   EXTRATOR CNC v6.5c - 100%% GUI Desktop
+echo  ============================================
+echo  (Interface grafica - ZERO console)
 echo.
 
 :: Ir para o diretorio do script

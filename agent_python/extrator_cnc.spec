@@ -42,6 +42,13 @@ hidden_imports = [
     'rules',
     'rules.rule_engine',
     
+    # GUI (v6.5c — 100% interface grafica)
+    'tkinter',
+    'tkinter.scrolledtext',
+    'tkinter.messagebox',
+    'tkinter.filedialog',
+    'tkinter.font',
+    
     # Dependencias que podem nao ser detectadas
     'playwright',
     'playwright.async_api',
@@ -98,7 +105,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=[
         # Excluir modulos pesados e desnecessarios
-        'tkinter',
+        # NOTA: tkinter NAO excluido — usado pela GUI (v6.5c)
         'matplotlib',
         'numpy',
         'pandas',
@@ -131,7 +138,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    console=True,  # MANTER console=True para ver logs do agente
+    console=False,  # v6.5c: 100% GUI — ZERO janela CMD
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
