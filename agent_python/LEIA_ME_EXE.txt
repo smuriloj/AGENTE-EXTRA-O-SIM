@@ -1,87 +1,99 @@
 ================================================================
-  EXTRATOR CNC v6.5 - GUIA PARA GERAR O .EXE
+  EXTRATOR CNC v6.5 - EXECUTAVEL STANDALONE
 ================================================================
 
-  Este pacote contem tudo para gerar o ExtratorCNC.exe
-  Um executavel Windows que NAO precisa de Python instalado!
-
-================================================================
-
-  PASSO A PASSO (SUPER SIMPLES):
-  ==============================
-
-  1. PRIMEIRA VEZ APENAS:
-     - De duplo-clique em  setup_windows.bat
-       (instala Python dependencies + Playwright Chromium)
-
-  2. GERAR O .EXE:
-     - De duplo-clique em  build_exe.bat
-     - Espere 3-5 minutos
-     - A pasta  dist\ExtratorCNC\  vai abrir automaticamente
-
-  3. USAR O .EXE:
-     - Abra a pasta  dist\ExtratorCNC\
-     - Edite o  .env  com suas credenciais (se necessario)
-     - De duplo-clique em  ExtratorCNC.exe
-     - Pronto! O agente inicia.
+  100% autonomo. Clicou, rodou.
+  NAO precisa de Python, NAO precisa instalar nada.
 
 ================================================================
 
-  DISTRIBUIR PARA OUTRO PC:
-  =========================
+  GERAR O .EXE (no seu PC com Python):
+  =====================================
 
-  Para usar em outro computador SEM Python:
+  1. Duplo-clique em  build_exe.bat
+  2. Espere 5-8 minutos
+  3. A pasta  dist\ExtratorCNC\  abre automaticamente
+  4. Dentro dela tem o  ExtratorCNC.exe
 
-  1. Copie TODA a pasta  dist\ExtratorCNC\  para o outro PC
-  2. No outro PC, execute  install_chromium.bat  (uma vez)
-     (precisa de internet para baixar o Chromium ~150MB)
-  3. Edite o .env com as credenciais
-  4. Execute  ExtratorCNC.exe
-
-  IMPORTANTE: O Chromium do Playwright precisa estar instalado
-  no PC onde o .exe vai rodar. O install_chromium.bat faz isso.
+  O build_exe.bat faz TUDO sozinho:
+  - Instala PyInstaller
+  - Instala dependencias
+  - Instala Chromium
+  - Compila o .exe
+  - Copia o Chromium para dentro da pasta do .exe
+  - Copia o .env
 
 ================================================================
 
-  ESTRUTURA APOS BUILD:
+  USAR O .EXE:
+  =============
+
+  1. Abra a pasta  dist\ExtratorCNC\
+  2. (Opcional) Edite o .env com suas credenciais
+  3. Duplo-clique em  ExtratorCNC.exe
+  4. PRONTO!
+
+================================================================
+
+  LEVAR PARA OUTRO PC:
   =====================
 
-  dist\ExtratorCNC\
-    ExtratorCNC.exe      <- O executavel principal
-    .env                 <- Suas credenciais (EDITE!)
-    .env.example         <- Template de configuracao
-    _internal\           <- Arquivos internos (NAO MEXA)
-    logs\                <- Logs de sessao (criado automatico)
-    screenshots\         <- Screenshots (criado automatico)
+  1. Copie TODA a pasta  dist\ExtratorCNC\  para o outro PC
+  2. No outro PC, duplo-clique em  ExtratorCNC.exe
+  3. Funciona em qualquer Windows 10/11 sem instalar NADA
+
+  A pasta contem TUDO que precisa:
+    ExtratorCNC.exe       <- O executavel
+    chromium-browser\     <- Navegador embutido (nao precisa Chrome)
+    .env                  <- Configuracao
+    _internal\            <- Modulos Python (nao mexa)
 
 ================================================================
 
-  SE ALGO DER ERRADO:
-  ====================
+  ESTRUTURA DA PASTA:
+  ===================
+
+  dist\ExtratorCNC\
+    ExtratorCNC.exe         <- CLIQUE AQUI para iniciar
+    .env                    <- Credenciais BMG + OpenAI
+    .env.example            <- Template de configuracao
+    chromium-browser\       <- Navegador (nao precisa ter Chrome)
+      chromium\
+        chrome-win\
+          chrome.exe        <- Chromium embutido
+    _internal\              <- Python empacotado (nao mexa)
+    logs\                   <- Logs de cada sessao
+    screenshots\            <- Capturas de tela
+
+================================================================
+
+  SOLUCAO DE PROBLEMAS:
+  =====================
 
   1. "Chromium nao encontrado":
-     -> Execute install_chromium.bat
+     -> Re-gere com build_exe.bat
+     -> Ou copie a pasta chromium-browser\ manualmente
 
-  2. "Erro ao importar modulo":
-     -> Execute build_exe.bat novamente
+  2. "Antivirus bloqueou":
+     -> Adicione ExtratorCNC.exe como excecao
+     -> E seguro — falso positivo do PyInstaller
 
-  3. "Antivirus bloqueou":
-     -> Adicione ExtratorCNC.exe como excecao no antivirus
-     -> PyInstaller gera .exe que alguns antivirus suspeitam
-        (falso positivo - e seguro)
+  3. ".env nao encontrado":
+     -> Copie .env.example para .env
+     -> Edite com suas credenciais
 
-  4. Qualquer outro erro:
-     -> Voce ainda pode usar o metodo antigo:
-        python run_agent.py  (via iniciar.bat)
+  4. Agente nao inicia:
+     -> Verifique se o .env tem as credenciais corretas
+     -> Tente rodar pelo metodo antigo: python run_agent.py
 
 ================================================================
 
-  ALTERNATIVA RAPIDA (SEM GERAR .EXE):
-  ====================================
+  ALTERNATIVA (sem compilar .exe):
+  ================================
 
-  Se preferir continuar usando sem compilar:
+  Se preferir usar sem compilar:
   1. Tenha Python 3.10+ instalado
-  2. Execute  setup_windows.bat  (uma vez)
+  2. Execute  setup_windows.bat  (primeira vez)
   3. Execute  iniciar.bat  (sempre)
 
 ================================================================

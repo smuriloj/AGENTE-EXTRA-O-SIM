@@ -1,15 +1,22 @@
 @echo off
 chcp 65001 >nul 2>&1
-title EXTRATOR CNC - Gerador de EXE
+title EXTRATOR CNC - Gerador de EXE Standalone
 color 0B
 
 echo.
 echo  ================================================================
-echo   EXTRATOR CNC - GERADOR DE EXECUTAVEL (.EXE)
+echo   EXTRATOR CNC - GERADOR DE EXECUTAVEL STANDALONE
 echo  ================================================================
 echo.
-echo   Este script vai gerar o ExtratorCNC.exe
-echo   Tempo estimado: 3-5 minutos na primeira vez
+echo   Este script gera o ExtratorCNC.exe 100%% autonomo.
+echo   Clicou, rodou. Sem Python, sem instalacao extra.
+echo.
+echo   O que sera empacotado:
+echo     - Agente Python completo
+echo     - Todas as dependencias
+echo     - Navegador Chromium (embutido!)
+echo.
+echo   Tempo estimado: 5-8 minutos
 echo.
 echo  ================================================================
 echo.
@@ -20,7 +27,7 @@ cd /d "%~dp0"
 :: =================================================================
 :: PASSO 1: Verificar Python
 :: =================================================================
-echo  [1/5] Verificando Python...
+echo  [1/7] Verificando Python...
 python --version >nul 2>&1
 if %errorlevel% neq 0 (
     echo.
@@ -34,13 +41,12 @@ if %errorlevel% neq 0 (
 for /f "tokens=*" %%i in ('python --version') do echo         %%i encontrado
 
 :: =================================================================
-:: PASSO 2: Instalar/atualizar PyInstaller
+:: PASSO 2: Instalar PyInstaller
 :: =================================================================
 echo.
-echo  [2/5] Instalando PyInstaller...
+echo  [2/7] Instalando PyInstaller...
 pip install pyinstaller --upgrade --quiet 2>nul
 if %errorlevel% neq 0 (
-    echo         Tentando com --user...
     pip install pyinstaller --upgrade --user --quiet 2>nul
 )
 echo         PyInstaller OK
@@ -49,83 +55,163 @@ echo         PyInstaller OK
 :: PASSO 3: Instalar dependencias do projeto
 :: =================================================================
 echo.
-echo  [3/5] Instalando dependencias do projeto...
+echo  [3/7] Instalando dependencias...
 pip install -r requirements.txt --quiet 2>nul
 echo         Dependencias OK
 
 :: =================================================================
-:: PASSO 4: Instalar Playwright Chromium
+:: PASSO 4: Instalar Playwright + Chromium
 :: =================================================================
 echo.
-echo  [4/5] Verificando Playwright Chromium...
-python -c "from playwright.sync_api import sync_playwright" 2>nul
+echo  [4/7] Instalando Playwright + Chromium...
+pip install playwright --quiet 2>nul
+playwright install chromium 2>nul
 if %errorlevel% neq 0 (
-    echo         Instalando Playwright browsers...
-    playwright install chromium
-) else (
-    echo         Playwright OK
+    python -m playwright install chromium 2>nul
 )
+echo         Playwright + Chromium OK
 
 :: =================================================================
 :: PASSO 5: GERAR O .EXE
 :: =================================================================
 echo.
-echo  [5/5] Gerando ExtratorCNC.exe...
-echo         Isso pode levar 3-5 minutos...
+echo  [5/7] Gerando ExtratorCNC.exe...
+echo         Compilando... (3-5 minutos)
 echo.
 
 :: Limpar build anterior
 if exist "build" rmdir /s /q "build" 2>nul
 if exist "dist" rmdir /s /q "dist" 2>nul
 
-:: Executar PyInstaller com spec
+:: Executar PyInstaller
 pyinstaller extrator_cnc.spec --noconfirm
 
 if %errorlevel% neq 0 (
     echo.
-    echo  ================================================================
-    echo   ERRO NA COMPILACAO!
-    echo  ================================================================
-    echo.
-    echo   Se o erro for sobre modulo nao encontrado, tente:
-    echo   1. pip install -r requirements.txt
-    echo   2. Rodar este script novamente
-    echo.
+    echo  ERRO NA COMPILACAO!
+    echo  Tente: pip install -r requirements.txt
+    echo  Depois rode este script novamente.
     pause
     exit /b 1
 )
+echo         ExtratorCNC.exe gerado!
 
 :: =================================================================
-:: SUCESSO
+:: PASSO 6: COPIAR CHROMIUM PARA DENTRO DA PASTA DO EXE
+:: =================================================================
+echo.
+echo  [6/7] Empacotando Chromium no executavel...
+
+:: Encontrar onde o Playwright instalou o Chromium
+set "CHROMIUM_SRC="
+
+:: Caminho padrao Windows: %LOCALAPPDATA%\ms-playwright\
+if exist "%LOCALAPPDATA%\ms-playwright" (
+    for /d %%D in ("%LOCALAPPDATA%\ms-playwright\chromium-*") do (
+        set "CHROMIUM_SRC=%%D"
+    )
+)
+
+:: Caminho alternativo: %USERPROFILE%\.cache\ms-playwright\
+if "%CHROMIUM_SRC%"=="" (
+    if exist "%USERPROFILE%\.cache\ms-playwright" (
+        for /d %%D in ("%USERPROFILE%\.cache\ms-playwright\chromium-*") do (
+            set "CHROMIUM_SRC=%%D"
+        )
+    )
+)
+
+if "%CHROMIUM_SRC%"=="" (
+    echo  AVISO: Chromium do Playwright nao encontrado!
+    echo  O .exe vai tentar usar o Chrome instalado no sistema.
+    echo  Se nao funcionar, execute: playwright install chromium
+    echo  E depois rode build_exe.bat novamente.
+    goto :skip_chromium
+)
+
+echo         Chromium encontrado em: %CHROMIUM_SRC%
+echo         Copiando para dist\ExtratorCNC\chromium-browser\...
+
+:: Criar pasta destino
+mkdir "dist\ExtratorCNC\chromium-browser" 2>nul
+
+:: Copiar toda a estrutura do Chromium
+xcopy "%CHROMIUM_SRC%" "dist\ExtratorCNC\chromium-browser\chromium\" /E /I /H /Y /Q >nul 2>&1
+
+:: Verificar se copiou
+if exist "dist\ExtratorCNC\chromium-browser\chromium\chrome-win\chrome.exe" (
+    echo         Chromium embutido com sucesso!
+) else if exist "dist\ExtratorCNC\chromium-browser\chromium\chrome-win64\chrome.exe" (
+    echo         Chromium embutido com sucesso!
+) else (
+    echo         AVISO: chrome.exe nao encontrado na copia.
+    echo         Estrutura copiada, verificando...
+    dir /s /b "dist\ExtratorCNC\chromium-browser\chrome.exe" 2>nul
+)
+
+:skip_chromium
+
+:: =================================================================
+:: PASSO 7: COPIAR CONFIGURACOES
+:: =================================================================
+echo.
+echo  [7/7] Copiando configuracoes...
+
+:: Copiar .env e .env.example
+if exist ".env" (
+    copy ".env" "dist\ExtratorCNC\.env" >nul 2>&1
+    echo         .env copiado
+)
+if exist ".env.example" (
+    copy ".env.example" "dist\ExtratorCNC\.env.example" >nul 2>&1
+    echo         .env.example copiado
+)
+
+:: Criar pastas de logs e screenshots
+mkdir "dist\ExtratorCNC\logs" 2>nul
+mkdir "dist\ExtratorCNC\screenshots" 2>nul
+
+:: =================================================================
+:: CALCULAR TAMANHO TOTAL
+:: =================================================================
+set SIZE=0
+for /f "tokens=3" %%a in ('dir "dist\ExtratorCNC" /s /-c 2^>nul ^| findstr "bytes"') do (
+    set SIZE=%%a
+)
+
+:: =================================================================
+:: SUCESSO!
 :: =================================================================
 echo.
 echo  ================================================================
-echo   SUCESSO! ExtratorCNC.exe GERADO!
+echo.
+echo     SUCESSO! ExtratorCNC.exe STANDALONE GERADO!
+echo.
 echo  ================================================================
 echo.
-echo   Localizacao: dist\ExtratorCNC\
+echo   Pasta: dist\ExtratorCNC\
 echo.
-echo   Arquivos gerados:
-echo     dist\ExtratorCNC\ExtratorCNC.exe    (o executavel)
-echo     dist\ExtratorCNC\.env               (configuracao - EDITE!)
-echo     dist\ExtratorCNC\.env.example       (template)
+echo   Conteudo:
+echo     ExtratorCNC.exe     - O executavel principal
+echo     chromium-browser\   - Navegador embutido
+echo     .env                - Configuracao (EDITE se necessario)
+echo     _internal\          - Modulos Python empacotados
+echo     logs\               - Logs de sessao
+echo     screenshots\        - Capturas de tela
+echo.
+echo  ================================================================
 echo.
 echo   COMO USAR:
-echo   1. Abra a pasta  dist\ExtratorCNC\
-echo   2. Edite o .env com suas credenciais (se necessario)
-echo   3. De duplo-clique em ExtratorCNC.exe
+echo     1. Abra a pasta  dist\ExtratorCNC\
+echo     2. De duplo-clique em  ExtratorCNC.exe
+echo     3. PRONTO! O agente inicia automaticamente.
 echo.
-echo   PARA DISTRIBUIR:
-echo   - Copie TODA a pasta dist\ExtratorCNC\ para outro PC
-echo   - Ou compacte como .zip e envie
-echo   - NAO precisa de Python instalado no PC destino!
+echo   PARA LEVAR A OUTRO PC:
+echo     Copie TODA a pasta  dist\ExtratorCNC\
+echo     Funciona em qualquer Windows 10/11 sem instalar nada!
 echo.
 echo  ================================================================
 echo.
-
-:: Copiar .env e .env.example para dist
-if exist ".env" copy ".env" "dist\ExtratorCNC\.env" >nul 2>&1
-if exist ".env.example" copy ".env.example" "dist\ExtratorCNC\.env.example" >nul 2>&1
 
 :: Abrir pasta de saida
 explorer "dist\ExtratorCNC"

@@ -33,26 +33,56 @@ from pathlib import Path
 # Quando empacotado com PyInstaller:
 #   - sys._MEIPASS = pasta temporaria com arquivos internos
 #   - sys.executable = caminho do .exe
-#   - Precisamos usar pasta do .exe para .env, logs, screenshots
+#   - BASE_DIR = pasta do .exe (para .env, logs, screenshots)
+#   - INTERNAL_DIR = pasta temporaria com modulos Python
 # Quando rodando como .py:
 #   - __file__ = caminho do run_agent.py
+#   - BASE_DIR = INTERNAL_DIR = pasta do projeto
 
-if getattr(sys, 'frozen', False):
-    # Rodando como .exe (PyInstaller)
-    # BASE_DIR = pasta onde o .exe esta
+IS_FROZEN = getattr(sys, 'frozen', False)
+
+if IS_FROZEN:
     BASE_DIR = Path(sys.executable).resolve().parent
-    # INTERNAL_DIR = pasta temporaria com modulos empacotados
     INTERNAL_DIR = Path(sys._MEIPASS)
-    # Adicionar INTERNAL_DIR ao path para imports funcionarem
     sys.path.insert(0, str(INTERNAL_DIR))
 else:
-    # Rodando como .py normal
     BASE_DIR = Path(__file__).resolve().parent
     INTERNAL_DIR = BASE_DIR
 
 # Garantir que estamos no diretorio correto para imports
 os.chdir(BASE_DIR)
 sys.path.insert(0, str(BASE_DIR))
+
+# =============================================================================
+# CHROMIUM EMBUTIDO: Configurar Playwright para usar o browser local
+# =============================================================================
+# Quando rodando como .exe, o Chromium esta empacotado em:
+#   ExtratorCNC/chromium-browser/  (copiado pelo build_exe.bat)
+# A variavel PLAYWRIGHT_BROWSERS_PATH diz ao Playwright onde procurar
+#
+# Quando rodando como .py, usa o Chromium instalado normalmente
+# =============================================================================
+
+CHROMIUM_LOCAL_PATH = None
+
+if IS_FROZEN:
+    # Procurar Chromium empacotado junto ao .exe
+    possible_paths = [
+        BASE_DIR / "chromium-browser",
+        BASE_DIR / "pw-browsers",
+        BASE_DIR / "_internal" / "chromium-browser",
+    ]
+    for p in possible_paths:
+        if p.exists():
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(p)
+            CHROMIUM_LOCAL_PATH = p
+            break
+else:
+    # Se nao esta congelado mas tem chromium-browser local, usar
+    local_chromium = BASE_DIR / "chromium-browser"
+    if local_chromium.exists():
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(local_chromium)
+        CHROMIUM_LOCAL_PATH = local_chromium
 
 # Criar diretorios necessarios
 LOGS_DIR = BASE_DIR / "logs"
@@ -67,13 +97,12 @@ try:
     if env_path.exists():
         load_dotenv(env_path)
     else:
-        # Tentar .env no diretorio de execucao
         if Path(".env").exists():
             load_dotenv()
 except ImportError:
-    pass  # python-dotenv nao instalado, usar variaveis de ambiente
+    pass
 
-# Configurar logging (agora com paths absolutos)
+# Configurar logging
 log_filename = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
 logging.basicConfig(
     level=logging.INFO,
@@ -89,6 +118,71 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger("agent.main")
+
+
+# =============================================================================
+# FUNCAO: Encontrar executavel do Chromium
+# =============================================================================
+def find_chromium_executable() -> str:
+    """Encontra o executavel do Chromium — embutido ou instalado pelo Playwright.
+    
+    Ordem de busca:
+    1. Chromium embutido na pasta do .exe (chromium-browser/)
+    2. Playwright browsers instalados no sistema
+    3. Chrome instalado no sistema (fallback)
+    
+    Returns:
+        Caminho para o executavel, ou None se nao encontrado
+    """
+    import glob
+    
+    # 1. Chromium embutido (junto ao .exe ou na pasta do projeto)
+    if CHROMIUM_LOCAL_PATH and CHROMIUM_LOCAL_PATH.exists():
+        # Playwright organiza: chromium-XXXX/chrome-win/chrome.exe
+        patterns = [
+            str(CHROMIUM_LOCAL_PATH / "**" / "chrome.exe"),
+            str(CHROMIUM_LOCAL_PATH / "**" / "chromium.exe"),
+            str(CHROMIUM_LOCAL_PATH / "**" / "chrome-win" / "chrome.exe"),
+            str(CHROMIUM_LOCAL_PATH / "**" / "chrome-win64" / "chrome.exe"),
+        ]
+        for pattern in patterns:
+            matches = glob.glob(pattern, recursive=True)
+            if matches:
+                logger.info(f"  Chromium embutido: {matches[0]}")
+                return matches[0]
+    
+    # 2. Playwright browsers path padrao
+    pw_paths = [
+        Path.home() / "AppData" / "Local" / "ms-playwright",  # Windows
+        Path.home() / ".cache" / "ms-playwright",  # Linux
+    ]
+    for pw_path in pw_paths:
+        if pw_path.exists():
+            patterns = [
+                str(pw_path / "chromium-*" / "chrome-win" / "chrome.exe"),
+                str(pw_path / "chromium-*" / "chrome-win64" / "chrome.exe"),
+                str(pw_path / "chromium-*" / "chrome-linux" / "chrome"),
+            ]
+            for pattern in patterns:
+                matches = glob.glob(pattern)
+                if matches:
+                    # Pegar a versao mais recente
+                    matches.sort(reverse=True)
+                    logger.info(f"  Chromium Playwright: {matches[0]}")
+                    return matches[0]
+    
+    # 3. Chrome do sistema (fallback)
+    system_chrome = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        str(Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "Application" / "chrome.exe"),
+    ]
+    for chrome in system_chrome:
+        if os.path.exists(chrome):
+            logger.info(f"  Chrome do sistema: {chrome}")
+            return chrome
+    
+    return None
 
 
 # =============================================================================
@@ -135,21 +229,22 @@ CONFIG = {
 
 def print_banner():
     """Exibe banner de inicio"""
-    banner = r"""
- ╔══════════════════════════════════════════════════════════════╗
- ║                                                              ║
- ║   ███████╗██╗  ██╗████████╗██████╗  █████╗ ████████╗ ██████╗ ║
- ║   ██╔════╝╚██╗██╔╝╚══██╔══╝██╔══██╗██╔══██╗╚══██╔══╝██╔═══╝ ║
- ║   █████╗   ╚███╔╝    ██║   ██████╔╝███████║   ██║   ██║     ║
- ║   ██╔══╝   ██╔██╗    ██║   ██╔══██╗██╔══██║   ██║   ██║     ║
- ║   ███████╗██╔╝ ██╗   ██║   ██║  ██║██║  ██║   ██║   ╚██████╗║
- ║   ╚══════╝╚═╝  ╚═╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝    ╚═════╝║
- ║                                                              ║
- ║          EXTRATOR CNC - Agente de Ativacao de Leads          ║
- ║          Portal BMG (portalfranqueado.help.com.br)           ║
- ║          v6.5 - Executavel Windows (.exe) + popup killer + JS expand    ║
- ║                                                              ║
- ╚══════════════════════════════════════════════════════════════╝
+    mode = "EXE" if IS_FROZEN else "Python"
+    banner = f"""
+ ================================================================
+ 
+   ███████╗██╗  ██╗████████╗██████╗  █████╗ ████████╗ ██████╗ 
+   ██╔════╝╚██╗██╔╝╚══██╔══╝██╔══██╗██╔══██╗╚══██╔══╝██╔═══╝ 
+   █████╗   ╚███╔╝    ██║   ██████╔╝███████║   ██║   ██║     
+   ██╔══╝   ██╔██╗    ██║   ██╔══██╗██╔══██║   ██║   ██║     
+   ███████╗██╔╝ ██╗   ██║   ██║  ██║██║  ██║   ██║   ╚██████╗
+   ╚══════╝╚═╝  ╚═╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝    ╚═════╝
+ 
+   EXTRATOR CNC - Agente de Ativacao de Leads
+   Portal BMG (portalfranqueado.help.com.br)
+   v6.5 - Executavel Standalone [{mode}]
+ 
+ ================================================================
 """
     print(banner)
 
@@ -159,11 +254,12 @@ def check_prerequisites():
     errors = []
     warnings = []
     
-    # 1. Verificar Python version
-    if sys.version_info < (3, 10):
-        errors.append(
-            f"Python 3.10+ necessario (atual: {sys.version_info.major}.{sys.version_info.minor})"
-        )
+    # 1. Se estamos no .exe, pular verificacao de Python version
+    if not IS_FROZEN:
+        if sys.version_info < (3, 10):
+            errors.append(
+                f"Python 3.10+ necessario (atual: {sys.version_info.major}.{sys.version_info.minor})"
+            )
     
     # 2. Verificar dependencias
     missing_deps = []
@@ -183,10 +279,16 @@ def check_prerequisites():
         missing_deps.append("openai")
     
     if missing_deps:
-        errors.append(
-            f"Dependencias faltando: {', '.join(missing_deps)}\n"
-            f"   Execute: pip install -r requirements.txt"
-        )
+        if IS_FROZEN:
+            errors.append(
+                f"Modulos internos corrompidos: {', '.join(missing_deps)}\n"
+                f"   Re-gere o .exe com build_exe.bat"
+            )
+        else:
+            errors.append(
+                f"Dependencias faltando: {', '.join(missing_deps)}\n"
+                f"   Execute: pip install -r requirements.txt"
+            )
     
     # 3. Verificar API key
     if not CONFIG["openai_api_key"]:
@@ -208,6 +310,24 @@ def check_prerequisites():
             "Arquivo .env nao encontrado.\n"
             "   Copie .env.example para .env e configure suas credenciais."
         )
+    
+    # 6. Verificar Chromium disponivel
+    chromium_path = find_chromium_executable()
+    if chromium_path:
+        logger.info(f"Chromium: OK")
+    else:
+        if IS_FROZEN:
+            errors.append(
+                "Chromium nao encontrado!\n"
+                "   A pasta chromium-browser/ deve estar junto ao .exe\n"
+                "   Re-gere o .exe com build_exe.bat"
+            )
+        else:
+            warnings.append(
+                "Chromium nao detectado localmente.\n"
+                "   O Playwright tentara usar o instalado no sistema.\n"
+                "   Se falhar, execute: playwright install chromium"
+            )
     
     # Exibir resultados
     if errors:
@@ -233,10 +353,12 @@ async def main():
     
     # Verificar pre-requisitos
     if not check_prerequisites():
+        input("\n  Pressione ENTER para sair...")
         sys.exit(1)
     
     logger.info(f"Inicio: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
     logger.info(f"Diretorio: {BASE_DIR}")
+    logger.info(f"Modo exe: {IS_FROZEN}")
     logger.info(f"Modo: {CONFIG['mode']}")
     logger.info(f"Balde: {CONFIG['balde_nivel_1']} -> {CONFIG['balde_nivel_2']}")
     logger.info(f"Max clientes: {CONFIG['max_clients']}")
@@ -244,6 +366,8 @@ async def main():
     logger.info(f"Sessao max: {CONFIG['max_session_minutes']} min")
     logger.info(f"Screenshots: {CONFIG['screenshot_dir']}")
     logger.info(f"Logs: {LOGS_DIR}")
+    if CHROMIUM_LOCAL_PATH:
+        logger.info(f"Chromium local: {CHROMIUM_LOCAL_PATH}")
 
     # Validar OpenAI API key
     has_api_key = bool(CONFIG["openai_api_key"])
@@ -265,8 +389,12 @@ async def main():
         from rules.rule_engine import RuleEngine
     except ImportError as e:
         logger.error(f"Modulo nao encontrado: {e}")
-        logger.error("Instale: pip install -r requirements.txt")
-        logger.error("Depois: playwright install chromium")
+        if IS_FROZEN:
+            logger.error("O executavel pode estar corrompido. Re-gere com build_exe.bat")
+        else:
+            logger.error("Instale: pip install -r requirements.txt")
+            logger.error("Depois: playwright install chromium")
+        input("\n  Pressione ENTER para sair...")
         sys.exit(1)
 
     # ==========================================================
@@ -306,6 +434,7 @@ async def main():
     # ==========================================================
     # INICIALIZAR PLAYWRIGHT (SEM async with para NAO fechar auto)
     # v6.2: O browser so fecha com confirmacao do usuario!
+    # v6.5: Detecta Chromium embutido para .exe standalone
     # ==========================================================
     logger.info("Iniciando navegador Chrome...")
     
@@ -313,11 +442,22 @@ async def main():
     browser = None
     
     try:
-        browser = await pw.chromium.launch(
-            headless=CONFIG["headless"],
-            slow_mo=CONFIG["slow_mo"],
-            args=anti.get_browser_args(),
-        )
+        # Determinar argumentos de lancamento
+        launch_args = {
+            "headless": CONFIG["headless"],
+            "slow_mo": CONFIG["slow_mo"],
+            "args": anti.get_browser_args(),
+        }
+        
+        # v6.5: Se temos Chromium embutido ou Chrome do sistema, usar diretamente
+        chromium_exe = find_chromium_executable()
+        if chromium_exe:
+            launch_args["executable_path"] = chromium_exe
+            logger.info(f"  Usando browser: {chromium_exe}")
+        else:
+            logger.info("  Usando Chromium padrao do Playwright")
+        
+        browser = await pw.chromium.launch(**launch_args)
 
         context_opts = anti.get_context_options()
         context_opts["ignore_https_errors"] = True
@@ -377,7 +517,6 @@ async def main():
     except Exception as e:
         # ==========================================================
         # v6.2: ERRO — mas NAO fechar o browser!
-        # O usuario precisa ver a tela para diagnostico
         # ==========================================================
         logger.critical("")
         logger.critical("!" * 70)
@@ -405,7 +544,6 @@ async def main():
 
     # ==============================================================
     # v6.2: CONFIRMACAO OBRIGATORIA ANTES DE FECHAR O NAVEGADOR
-    # O browser NUNCA fecha sozinho — sempre pede ao usuario
     # ==============================================================
     logger.info("")
     logger.info("=" * 70)
@@ -420,7 +558,6 @@ async def main():
     logger.info("=" * 70)
     
     try:
-        # Usar asyncio para nao bloquear (Windows compativel)
         await asyncio.get_event_loop().run_in_executor(
             None, lambda: input("\n  >>> Pressione ENTER para fechar o navegador... ")
         )
