@@ -1,14 +1,13 @@
 """
 =============================================================================
-  EXTRATOR CNC v6.5 - Aplicativo Desktop (100% GUI, ZERO console)
+  EXTRATOR CNC v6.5d - Desktop 100% GUI com CONTROLE MANUAL
 =============================================================================
-  Executavel Windows completo com interface grafica.
-  Duplo-clique e roda. Sem terminal, sem CMD, sem Python.
-  
-  FLUXO:
-  1. Janela de configuracao (login/senha/balde)
-  2. Janela principal com logs em tempo real + indicadores visuais
-  3. Tudo visual — nenhuma janela preta aparece
+  - Tela 1: Login/credenciais
+  - Tela 2: Dashboard com logs + BOTOES DE CONTROLE
+  - Botoes: LOGIN, PULAR BIOMETRIA, SELECIONAR BALDE, PROCESSAR,
+            FECHAR POPUPS, RECARREGAR, SESSAO COMPLETA
+  - NUNCA fecha sozinho — sempre espera comando do usuario
+  - Zero janela CMD (console=False no .spec)
 =============================================================================
 """
 
@@ -203,7 +202,7 @@ class ConfigWindow:
         self.values = load_env_values()
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v6.5")
+        self.root.title("Extrator CNC v6.5d")
         self.root.resizable(False, False)
         
         w, h = 560, 680
@@ -385,24 +384,38 @@ class QueueLogHandler(logging.Handler):
 
 
 # =============================================================================
-# TELA 2: JANELA PRINCIPAL (logs + status + progresso)
+# TELA 2: JANELA PRINCIPAL (logs + status + CONTROLE MANUAL)
 # =============================================================================
 class MainWindow:
-    def __init__(self, config: dict, log_queue: queue.Queue):
+    """
+    Dashboard com:
+    - Top bar: titulo + status
+    - Cards de metricas
+    - PAINEL DE CONTROLE com botoes de acao
+    - Area de logs em tempo real
+    - Bottom bar: timer + fechar
+    
+    O agente NUNCA fecha sozinho. Apos erro ou conclusao,
+    os botoes ficam disponiveis para retry.
+    """
+    
+    def __init__(self, config: dict, log_queue: queue.Queue, cmd_queue: queue.Queue):
         self.config = config
         self.log_queue = log_queue
+        self.cmd_queue = cmd_queue
         self.running = False
         self.agent_thread = None
+        self._busy = False  # True enquanto um comando esta executando
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v6.5 - Executando")
+        self.root.title("Extrator CNC v6.5d - Controle Manual")
         
-        w, h = 900, 680
+        w, h = 1050, 720
         sx = (self.root.winfo_screenwidth() - w) // 2
         sy = (self.root.winfo_screenheight() - h) // 2
         self.root.geometry(f"{w}x{h}+{sx}+{sy}")
         self.root.configure(bg=BG)
-        self.root.minsize(700, 500)
+        self.root.minsize(800, 550)
         
         # Icon
         try:
@@ -413,12 +426,11 @@ class MainWindow:
         except Exception:
             pass
         
-        # ====== TOP BAR (status indicators) ======
+        # ====== TOP BAR ======
         top = tk.Frame(self.root, bg=BG2, height=70)
         top.pack(fill="x")
         top.pack_propagate(False)
         
-        # Logo + titulo
         tl = tk.Frame(top, bg=BG2)
         tl.pack(side="left", padx=16, pady=8)
         tk.Label(tl, text="EXTRATOR CNC", font=("Segoe UI", 16, "bold"),
@@ -426,11 +438,10 @@ class MainWindow:
         tk.Label(tl, text=f"Portal BMG | {config['balde_nivel_1']} > {config['balde_nivel_2']}",
                  font=("Segoe UI", 9), fg=FG2, bg=BG2).pack(anchor="w")
         
-        # Indicadores direita
         tr = tk.Frame(top, bg=BG2)
         tr.pack(side="right", padx=16, pady=8)
         
-        self.lbl_status = tk.Label(tr, text="  INICIANDO...  ",
+        self.lbl_status = tk.Label(tr, text="  AGUARDANDO  ",
                                    font=("Segoe UI", 11, "bold"), fg="#000",
                                    bg=YELLOW, relief="flat", padx=8, pady=2)
         self.lbl_status.pack(anchor="e")
@@ -439,19 +450,72 @@ class MainWindow:
                                  font=("Segoe UI", 9), fg=FG2, bg=BG2)
         self.lbl_info.pack(anchor="e")
         
-        # ====== CARDS (metricas) ======
+        # ====== CARDS ======
         cards_frame = tk.Frame(self.root, bg=BG)
-        cards_frame.pack(fill="x", padx=16, pady=(12, 6))
+        cards_frame.pack(fill="x", padx=16, pady=(10, 6))
         
-        self.card_fase = self._card(cards_frame, "FASE", "Preparando...")
+        self.card_fase = self._card(cards_frame, "FASE", "Aguardando...")
         self.card_cliente = self._card(cards_frame, "CLIENTE", "-")
         self.card_total = self._card(cards_frame, "PROCESSADOS", "0")
         self.card_ok = self._card(cards_frame, "SUCESSO", "0")
         self.card_erro = self._card(cards_frame, "ERROS", "0")
         
-        # ====== LOG AREA ======
-        log_frame = tk.Frame(self.root, bg=BG)
-        log_frame.pack(fill="both", expand=True, padx=16, pady=(6, 8))
+        # ====== AREA CENTRAL: CONTROLE (esquerda) + LOGS (direita) ======
+        center = tk.Frame(self.root, bg=BG)
+        center.pack(fill="both", expand=True, padx=16, pady=(6, 8))
+        
+        # --- PAINEL DE CONTROLE (esquerda) ---
+        ctrl_frame = tk.Frame(center, bg=BG2, width=200)
+        ctrl_frame.pack(side="left", fill="y", padx=(0, 10))
+        ctrl_frame.pack_propagate(False)
+        
+        tk.Label(ctrl_frame, text="CONTROLE MANUAL",
+                 font=("Segoe UI", 10, "bold"), fg=ACCENT, bg=BG2).pack(
+            anchor="w", padx=12, pady=(12, 8))
+        
+        # Botoes de acao — cada um envia um comando para a cmd_queue
+        btn_defs = [
+            ("sessao",   "SESSAO COMPLETA", "#00c853", "Executa login + balde + processar tudo automaticamente"),
+            ("login",    "FAZER LOGIN",     "#2196f3", "Navega para o portal e faz login"),
+            ("pular",    "PULAR BIOMETRIA", "#ff9800", "Clica no botao 'Pular' da biometria"),
+            ("balde",    "SELECIONAR BALDE","#9c27b0", "Seleciona o balde configurado"),
+            ("processar","PROCESSAR CLIENTE","#4caf50", "Processa o cliente atual na tela"),
+            ("popup",    "FECHAR POPUPS",   "#f44336", "Tenta fechar todos os popups"),
+            ("recarregar","RECARREGAR PAG.", "#607d8b", "Recarrega a pagina do portal"),
+            ("screenshot","TIRAR SCREENSHOT","#795548", "Captura a tela atual"),
+        ]
+        
+        self.action_buttons = {}
+        for cmd_name, label, color, tooltip in btn_defs:
+            btn = tk.Button(
+                ctrl_frame, text=f"  {label}  ",
+                font=("Segoe UI", 9, "bold"), bg=color, fg="#fff",
+                relief="flat", cursor="hand2", anchor="w",
+                activebackground=color,
+                command=lambda c=cmd_name: self._send_command(c)
+            )
+            btn.pack(fill="x", padx=12, pady=3, ipady=4)
+            self.action_buttons[cmd_name] = btn
+            
+            # Tooltip simples via bind
+            btn.bind("<Enter>", lambda e, t=tooltip: self._show_tooltip(e, t))
+            btn.bind("<Leave>", lambda e: self._hide_tooltip())
+        
+        # Separador visual
+        tk.Frame(ctrl_frame, bg="#3a3f5a", height=1).pack(fill="x", padx=12, pady=8)
+        
+        # Status do comando
+        self.lbl_cmd_status = tk.Label(ctrl_frame, text="Pronto para comandos",
+                                        font=("Segoe UI", 8), fg=FG2, bg=BG2,
+                                        wraplength=176, justify="left")
+        self.lbl_cmd_status.pack(anchor="w", padx=12)
+        
+        # Tooltip label (hidden by default)
+        self._tooltip_label = None
+        
+        # --- LOGS (direita) ---
+        log_frame = tk.Frame(center, bg=BG)
+        log_frame.pack(side="right", fill="both", expand=True)
         
         tk.Label(log_frame, text="LOGS EM TEMPO REAL",
                  font=("Segoe UI", 9, "bold"), fg=ACCENT, bg=BG).pack(anchor="w")
@@ -463,37 +527,34 @@ class MainWindow:
         )
         self.log_text.pack(fill="both", expand=True, pady=(4, 0))
         
-        # Tags de cor por nivel
         self.log_text.tag_configure("INFO", foreground="#70a0d0")
         self.log_text.tag_configure("WARNING", foreground=ORANGE)
         self.log_text.tag_configure("ERROR", foreground=RED)
         self.log_text.tag_configure("CRITICAL", foreground="#ff5252", font=("Consolas", 9, "bold"))
         self.log_text.tag_configure("SUCCESS", foreground=GREEN)
         self.log_text.tag_configure("PHASE", foreground=ACCENT, font=("Consolas", 10, "bold"))
+        self.log_text.tag_configure("CMD", foreground="#e040fb", font=("Consolas", 9, "bold"))
         
         # ====== BOTTOM BAR ======
         bot = tk.Frame(self.root, bg=BG2, height=50)
         bot.pack(fill="x", side="bottom")
         bot.pack_propagate(False)
         
-        self.btn_stop = tk.Button(bot, text="  PARAR AGENTE  ",
-                                  font=("Segoe UI", 10, "bold"), bg=RED, fg="#fff",
-                                  relief="flat", cursor="hand2",
-                                  command=self._on_stop)
-        self.btn_stop.pack(side="right", padx=16, pady=8)
-        
-        self.btn_close = tk.Button(bot, text="  FECHAR  ",
-                                   font=("Segoe UI", 10), bg="#3a3f5a", fg=FG,
+        self.btn_close = tk.Button(bot, text="  FECHAR TUDO  ",
+                                   font=("Segoe UI", 10, "bold"), bg=RED, fg="#fff",
                                    relief="flat", cursor="hand2",
-                                   command=self._on_close, state="disabled")
-        self.btn_close.pack(side="right", pady=8)
+                                   command=self._on_close)
+        self.btn_close.pack(side="right", padx=16, pady=8)
         
         self.lbl_time = tk.Label(bot, text="", font=("Segoe UI", 9), fg=FG2, bg=BG2)
         self.lbl_time.pack(side="left", padx=16)
         
+        self.lbl_nav_status = tk.Label(bot, text="Navegador: iniciando...",
+                                        font=("Segoe UI", 9), fg=FG2, bg=BG2)
+        self.lbl_nav_status.pack(side="left", padx=16)
+        
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_x)
         
-        # Timer para ler a fila de logs
         self.start_time = datetime.now()
         self._poll_queue()
         self._update_time()
@@ -505,6 +566,47 @@ class MainWindow:
         lbl = tk.Label(f, text=value, font=("Segoe UI", 13, "bold"), fg=FG, bg=BG3)
         lbl.pack(anchor="w")
         return lbl
+    
+    def _show_tooltip(self, event, text):
+        self.lbl_cmd_status.configure(text=text)
+    
+    def _hide_tooltip(self):
+        if not self._busy:
+            self.lbl_cmd_status.configure(text="Pronto para comandos")
+    
+    def _send_command(self, cmd_name):
+        """Envia comando para a thread do agente."""
+        if self._busy:
+            self._append_log(f">>> Aguarde... comando anterior em execucao", "WARNING")
+            return
+        
+        self._busy = True
+        self._set_buttons_state("disabled")
+        self.lbl_cmd_status.configure(text=f"Executando: {cmd_name.upper()}...")
+        self._append_log(f">>> COMANDO: {cmd_name.upper()}", "CMD")
+        
+        # Enviar para a thread do agente
+        self.cmd_queue.put(cmd_name)
+    
+    def _set_buttons_state(self, state):
+        for btn in self.action_buttons.values():
+            btn.configure(state=state)
+    
+    def _on_command_done(self, result_text):
+        """Chamado quando um comando termina."""
+        self._busy = False
+        self._set_buttons_state("normal")
+        self.lbl_cmd_status.configure(text="Pronto para comandos")
+        if result_text:
+            self._append_log(f">>> Resultado: {result_text}", "SUCCESS")
+    
+    def _on_command_error(self, error_text):
+        """Chamado quando um comando falha."""
+        self._busy = False
+        self._set_buttons_state("normal")
+        self.lbl_cmd_status.configure(text="ERRO - Tente outro comando")
+        if error_text:
+            self._append_log(f">>> ERRO: {error_text}", "ERROR")
     
     def _append_log(self, text, tag="INFO"):
         self.log_text.configure(state="normal")
@@ -519,7 +621,6 @@ class MainWindow:
                 msg_type, level, text = self.log_queue.get_nowait()
                 
                 if msg_type == "log":
-                    # Determinar tag
                     if level >= logging.CRITICAL:
                         tag = "CRITICAL"
                     elif level >= logging.ERROR:
@@ -529,20 +630,28 @@ class MainWindow:
                     else:
                         tag = "INFO"
                     
-                    # Detectar fases e eventos especiais nos logs
                     txt_lower = text.lower()
-                    if "fase" in txt_lower or "════" in text or "────" in text:
+                    if "fase" in txt_lower or "====" in text:
                         tag = "PHASE"
                     elif "sucesso" in txt_lower or "ok!" in txt_lower:
                         tag = "SUCCESS"
                     
                     self._append_log(text, tag)
-                    
-                    # Atualizar cards baseado no conteudo do log
                     self._parse_log_for_cards(text)
+                
+                elif msg_type == "cmd_done":
+                    # Comando concluido com sucesso
+                    self._on_command_done(text)
+                
+                elif msg_type == "cmd_error":
+                    # Comando falhou
+                    self._on_command_error(text)
                 
                 elif msg_type == "status":
                     self._set_status(text, level)
+                
+                elif msg_type == "nav_status":
+                    self.lbl_nav_status.configure(text=f"Navegador: {text}")
                 
                 elif msg_type == "done":
                     self._on_agent_done(text)
@@ -554,22 +663,20 @@ class MainWindow:
             self.root.after(100, self._poll_queue)
     
     def _parse_log_for_cards(self, text):
-        """Extrai informacoes dos logs para atualizar os cards."""
         tl = text.lower()
         
-        if "fase 1" in tl or "login" in tl and "iniciando" in tl:
+        if "fase 1" in tl or ("login" in tl and "iniciando" in tl):
             self.card_fase.configure(text="Login")
             self.lbl_status.configure(text="  LOGIN  ", bg=YELLOW)
         elif "fase 2" in tl or "biometr" in tl:
             self.card_fase.configure(text="Biometria")
-        elif "fase 3" in tl or "balde" in tl and "selecionar" in tl:
-            self.card_fase.configure(text="Selecionando Balde")
+        elif "fase 3" in tl or ("balde" in tl and "selecionar" in tl):
+            self.card_fase.configure(text="Sel. Balde")
         elif "fase 4" in tl or "sessao de ativacao" in tl:
             self.card_fase.configure(text="Processando")
             self.lbl_status.configure(text="  EXECUTANDO  ", bg=GREEN)
         
         if "cliente " in tl and "/" in text:
-            # Extrair "CLIENTE 3/100"
             try:
                 for part in text.split():
                     if "/" in part and part.replace("/", "").isdigit():
@@ -589,18 +696,18 @@ class MainWindow:
             except Exception:
                 pass
         
-        if "erro" in tl and ("encontrado" in tl or "fatal" in tl):
+        if "erro" in tl and ("encontrado" in tl or "fatal" in tl or "credenciais" in tl):
             try:
                 cur = int(self.card_erro.cget("text"))
                 self.card_erro.configure(text=str(cur + 1))
             except Exception:
-                pass
+                self.card_erro.configure(text="1")
         
-        if "resumo da sessao" in tl:
-            self.card_fase.configure(text="Finalizado")
+        if "resumo da sessao" in tl or "resumo:" in tl:
+            self.card_fase.configure(text="Concluido")
             self.lbl_status.configure(text="  CONCLUIDO  ", bg=GREEN)
         
-        if "login ok" in tl:
+        if "login ok" in tl or "login concluido" in tl:
             self.card_fase.configure(text="Login OK")
             self.lbl_status.configure(text="  CONECTADO  ", bg=GREEN)
         
@@ -613,16 +720,16 @@ class MainWindow:
                                   bg=colors.get(color_code, YELLOW))
     
     def _on_agent_done(self, summary_text):
-        """Chamado quando o agente termina."""
-        self.running = False
-        self.btn_stop.configure(state="disabled")
-        self.btn_close.configure(state="normal")
-        self.lbl_status.configure(text="  FINALIZADO  ", bg=GREEN)
-        self.card_fase.configure(text="Concluido")
+        """Agente terminou — mas NAO fecha. Botoes continuam disponiveis."""
+        self._busy = False
+        self._set_buttons_state("normal")
+        self.lbl_status.configure(text="  PRONTO  ", bg=GREEN)
+        self.card_fase.configure(text="Pronto")
+        self.lbl_cmd_status.configure(text="Pronto para novo comando")
         self._append_log("", "INFO")
-        self._append_log("=" * 60, "PHASE")
-        self._append_log("  AGENTE FINALIZADO — Pode fechar esta janela", "SUCCESS")
-        self._append_log("=" * 60, "PHASE")
+        self._append_log("=" * 55, "PHASE")
+        self._append_log("  AGENTE PRONTO — Escolha um comando ou feche", "SUCCESS")
+        self._append_log("=" * 55, "PHASE")
         if summary_text:
             self._append_log(summary_text, "SUCCESS")
     
@@ -634,53 +741,50 @@ class MainWindow:
         if self.root.winfo_exists():
             self.root.after(1000, self._update_time)
     
-    def _on_stop(self):
-        if messagebox.askyesno("Parar Agente",
-                               "Tem certeza que deseja parar o agente?\n"
-                               "O navegador sera fechado."):
-            self.running = False
-            self.lbl_status.configure(text="  PARANDO...  ", bg=RED)
-            self._append_log(">>> PARADA SOLICITADA PELO USUARIO <<<", "WARNING")
-            self.btn_stop.configure(state="disabled")
-            self.btn_close.configure(state="normal")
-    
     def _on_close_x(self):
-        if self.running:
-            if messagebox.askyesno("Fechar", "O agente ainda esta rodando.\nDeseja parar e fechar?"):
-                self.running = False
-                self.root.after(2000, self.root.destroy)
-        else:
-            self.root.destroy()
+        """Fechar pelo X — pede confirmacao se navegador ativo."""
+        if self._busy:
+            if not messagebox.askyesno("Fechar", "Um comando esta em execucao.\nDeseja fechar mesmo assim?"):
+                return
+        self.cmd_queue.put("quit")
+        self.root.after(1500, self.root.destroy)
     
     def _on_close(self):
-        self.running = False
-        self.root.destroy()
+        """Botao FECHAR TUDO."""
+        self.cmd_queue.put("quit")
+        self.root.after(1500, self.root.destroy)
     
     def run(self):
         self.root.mainloop()
 
 
 # =============================================================================
-# FUNCAO DO AGENTE (roda em thread separada)
+# THREAD DO AGENTE — Loop de comandos
 # =============================================================================
-def run_agent_thread(config: dict, log_queue: queue.Queue, main_window: MainWindow):
-    """Executa o agente numa thread separada usando asyncio."""
+def run_agent_thread(config: dict, log_queue: queue.Queue,
+                     cmd_queue: queue.Queue, main_window: MainWindow):
+    """
+    Thread separada que:
+    1. Inicializa Playwright + componentes
+    2. Fica num LOOP infinito esperando comandos da GUI
+    3. Executa o comando pedido
+    4. Reporta resultado de volta para a GUI
+    5. NUNCA termina sozinha (exceto 'quit')
+    """
     
-    async def _agent_main():
-        # Configurar logging para fila
+    async def _agent_loop():
+        # ---- Configurar logging ----
         log_file = str(LOGS_DIR / f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
         
         logger = logging.getLogger("agent.main")
         logger.setLevel(logging.INFO)
         logger.handlers.clear()
         
-        # Handler para a GUI
         gui_handler = QueueLogHandler(log_queue)
         gui_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s",
                                                     datefmt="%H:%M:%S"))
         logger.addHandler(gui_handler)
         
-        # Handler para arquivo
         try:
             file_handler = logging.FileHandler(log_file, mode="w", encoding="utf-8")
             file_handler.setFormatter(logging.Formatter(
@@ -690,26 +794,24 @@ def run_agent_thread(config: dict, log_queue: queue.Queue, main_window: MainWind
         except Exception:
             pass
         
-        # Tambem capturar logs de sub-modulos
-        for name in ["agent", "agent.flow", "agent.vision", "agent.excel"]:
-            sub_logger = logging.getLogger(name)
-            sub_logger.setLevel(logging.INFO)
-            if not sub_logger.handlers:
-                sub_logger.addHandler(gui_handler)
+        for name in ["agent", "agent.flow", "agent.vision", "agent.excel",
+                      "agent.anti", "agent.rules"]:
+            sub = logging.getLogger(name)
+            sub.setLevel(logging.INFO)
+            if not any(isinstance(h, QueueLogHandler) for h in sub.handlers):
+                sub.addHandler(gui_handler)
         
-        # Root logger para pegar TUDO
         root_logger = logging.getLogger()
         root_logger.setLevel(logging.INFO)
-        root_logger.addHandler(gui_handler)
+        if not any(isinstance(h, QueueLogHandler) for h in root_logger.handlers):
+            root_logger.addHandler(gui_handler)
         
         logger.info(f"Inicio: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
         logger.info(f"Diretorio: {BASE_DIR}")
         logger.info(f"Usuario: {config['username'][:8]}***")
         logger.info(f"Balde: {config['balde_nivel_1']} -> {config['balde_nivel_2']}")
-        logger.info(f"Max clientes: {config['max_clients']}")
-        logger.info(f"Sessao max: {config['max_session_minutes']} min")
         
-        # Importar modulos
+        # ---- Importar modulos ----
         try:
             from playwright.async_api import async_playwright
             from modules.vision_module import VisionModule
@@ -719,10 +821,11 @@ def run_agent_thread(config: dict, log_queue: queue.Queue, main_window: MainWind
             from rules.rule_engine import RuleEngine
         except ImportError as e:
             logger.error(f"Modulo nao encontrado: {e}")
-            log_queue.put(("done", 0, f"Erro: modulo {e} nao encontrado"))
+            log_queue.put(("cmd_error", 0, f"Modulo {e} nao encontrado"))
+            log_queue.put(("done", 0, f"Erro: modulo {e}"))
             return
         
-        # Inicializar componentes
+        # ---- Inicializar componentes ----
         logger.info("Inicializando componentes...")
         
         baldes_path = config["baldes_path"]
@@ -742,10 +845,13 @@ def run_agent_thread(config: dict, log_queue: queue.Queue, main_window: MainWind
                                error_probability=0.01)
         anti = AntiDetection(profile=profile)
         
-        # Iniciar Playwright
+        # ---- Iniciar Playwright ----
         logger.info("Iniciando navegador...")
         pw = await async_playwright().start()
         browser = None
+        context = None
+        page = None
+        flow = None
         
         try:
             launch_args = {
@@ -768,75 +874,182 @@ def run_agent_thread(config: dict, log_queue: queue.Queue, main_window: MainWind
             
             page = await context.new_page()
             logger.info("Navegador iniciado com anti-deteccao")
+            log_queue.put(("nav_status", 0, "conectado"))
             
             flow = BMGFlowExecutor(page=page, vision_module=vision,
                                    excel_manager=excel, rule_engine=rules,
                                    config=config, anti_detection=anti)
             
-            logger.info("=" * 60)
-            logger.info("  INICIANDO SESSAO DE ATIVACAO")
-            logger.info("=" * 60)
-            
             main_window.running = True
             
-            summary = await flow.execute_full_session(
-                nivel_1=config["balde_nivel_1"],
-                nivel_2=config["balde_nivel_2"],
-                max_clients=config["max_clients"],
-            )
+            logger.info("=" * 55)
+            logger.info("  PRONTO — Use os botoes para controlar o agente")
+            logger.info("=" * 55)
+            log_queue.put(("cmd_done", 0, "Navegador pronto. Escolha um comando."))
             
-            # Resumo
-            resume = (
-                f"Processados: {summary.get('total_processed', 0)} | "
-                f"Sucesso: {summary.get('success', 0)} | "
-                f"Erros: {summary.get('errors', 0)} | "
-                f"Duracao: {summary.get('duration_formatted', '?')}"
-            )
-            logger.info("=" * 60)
-            logger.info("  RESUMO: " + resume)
-            logger.info("=" * 60)
-            
-            log_queue.put(("done", 0, resume))
-        
-        except KeyboardInterrupt:
-            logger.info("Agente interrompido")
-            log_queue.put(("done", 0, "Interrompido pelo usuario"))
-        
         except Exception as e:
-            logger.critical(f"ERRO: {e}")
-            
-            try:
-                if browser and browser.is_connected():
-                    pages = context.pages if context else []
-                    if pages:
-                        ep = str(SCREENSHOTS_DIR / f"ERRO_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
-                        await pages[0].screenshot(path=ep, full_page=True)
-                        logger.info(f"Screenshot salvo: {ep}")
-            except Exception:
-                pass
-            
-            log_queue.put(("done", 0, f"Erro: {e}"))
+            logger.critical(f"Erro ao iniciar navegador: {e}")
+            log_queue.put(("cmd_error", 0, f"Navegador: {e}"))
+            log_queue.put(("nav_status", 0, "ERRO"))
+            # Nao retorna — fica no loop para tentar de novo se necessario
         
-        finally:
-            # Fechar browser
+        # ============================================================
+        # LOOP PRINCIPAL — Espera comandos da GUI
+        # ============================================================
+        while True:
             try:
-                if browser and browser.is_connected():
-                    await browser.close()
-                await pw.stop()
-                logger.info("Navegador fechado.")
-            except Exception:
-                pass
+                # Esperar comando (timeout para nao travar)
+                try:
+                    cmd = await asyncio.get_event_loop().run_in_executor(
+                        None, lambda: cmd_queue.get(timeout=0.5)
+                    )
+                except queue.Empty:
+                    continue
+                
+                if cmd == "quit":
+                    logger.info("Encerrando agente...")
+                    break
+                
+                # Verificar se browser ainda esta vivo
+                if flow is None or browser is None or not browser.is_connected():
+                    logger.error("Navegador nao esta conectado!")
+                    log_queue.put(("cmd_error", 0, "Navegador desconectado. Feche e reabra."))
+                    continue
+                
+                # ---- EXECUTAR COMANDO ----
+                logger.info(f"--- Executando: {cmd.upper()} ---")
+                
+                if cmd == "login":
+                    try:
+                        result = await flow.execute_login()
+                        if result:
+                            log_queue.put(("cmd_done", 0, "Login realizado com sucesso!"))
+                        else:
+                            log_queue.put(("cmd_error", 0, "Login falhou. Verifique credenciais."))
+                    except Exception as e:
+                        logger.error(f"Erro no login: {e}")
+                        log_queue.put(("cmd_error", 0, f"Login: {e}"))
+                
+                elif cmd == "pular":
+                    try:
+                        result = await flow.skip_biometric()
+                        if result:
+                            log_queue.put(("cmd_done", 0, "Biometria pulada!"))
+                        else:
+                            log_queue.put(("cmd_error", 0, "Nao encontrou botao pular."))
+                    except Exception as e:
+                        logger.error(f"Erro pular biometria: {e}")
+                        log_queue.put(("cmd_error", 0, f"Pular: {e}"))
+                
+                elif cmd == "balde":
+                    try:
+                        result = await flow.select_balde(
+                            config["balde_nivel_1"], config["balde_nivel_2"]
+                        )
+                        if result:
+                            log_queue.put(("cmd_done", 0, "Balde selecionado!"))
+                        else:
+                            log_queue.put(("cmd_error", 0, "Nao conseguiu selecionar balde."))
+                    except Exception as e:
+                        logger.error(f"Erro selecionar balde: {e}")
+                        log_queue.put(("cmd_error", 0, f"Balde: {e}"))
+                
+                elif cmd == "processar":
+                    try:
+                        result = await flow.process_current_client()
+                        log_queue.put(("cmd_done", 0, f"Cliente processado: {result}"))
+                    except Exception as e:
+                        logger.error(f"Erro processar cliente: {e}")
+                        log_queue.put(("cmd_error", 0, f"Processar: {e}"))
+                
+                elif cmd == "popup":
+                    try:
+                        closed = await flow._close_bmg_known_popups()
+                        if closed > 0:
+                            log_queue.put(("cmd_done", 0, f"{closed} popup(s) fechado(s)!"))
+                        else:
+                            # Tentar estrategias genericas
+                            closed2 = await flow._close_all_popups()
+                            if closed2 > 0:
+                                log_queue.put(("cmd_done", 0, f"{closed2} popup(s) fechado(s) (generico)!"))
+                            else:
+                                log_queue.put(("cmd_done", 0, "Nenhum popup encontrado."))
+                    except Exception as e:
+                        logger.error(f"Erro fechar popups: {e}")
+                        log_queue.put(("cmd_error", 0, f"Popup: {e}"))
+                
+                elif cmd == "recarregar":
+                    try:
+                        await page.reload(wait_until="networkidle", timeout=30000)
+                        log_queue.put(("cmd_done", 0, "Pagina recarregada!"))
+                    except Exception as e:
+                        logger.error(f"Erro recarregar: {e}")
+                        log_queue.put(("cmd_error", 0, f"Recarregar: {e}"))
+                
+                elif cmd == "screenshot":
+                    try:
+                        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+                        ss_path = str(SCREENSHOTS_DIR / f"manual_{ts}.png")
+                        await page.screenshot(path=ss_path, full_page=True)
+                        logger.info(f"Screenshot salvo: {ss_path}")
+                        log_queue.put(("cmd_done", 0, f"Screenshot: {ss_path}"))
+                    except Exception as e:
+                        logger.error(f"Erro screenshot: {e}")
+                        log_queue.put(("cmd_error", 0, f"Screenshot: {e}"))
+                
+                elif cmd == "sessao":
+                    try:
+                        logger.info("=" * 55)
+                        logger.info("  SESSAO COMPLETA — Modo automatico")
+                        logger.info("=" * 55)
+                        summary = await flow.execute_full_session(
+                            nivel_1=config["balde_nivel_1"],
+                            nivel_2=config["balde_nivel_2"],
+                            max_clients=config["max_clients"],
+                        )
+                        resume = (
+                            f"Processados: {summary.get('total_processed', 0)} | "
+                            f"Sucesso: {summary.get('success', 0)} | "
+                            f"Erros: {summary.get('errors', 0)} | "
+                            f"Duracao: {summary.get('duration_formatted', '?')}"
+                        )
+                        logger.info("=" * 55)
+                        logger.info("  RESUMO: " + resume)
+                        logger.info("=" * 55)
+                        log_queue.put(("cmd_done", 0, resume))
+                    except Exception as e:
+                        logger.error(f"Erro sessao completa: {e}")
+                        log_queue.put(("cmd_error", 0, f"Sessao: {e}"))
+                
+                else:
+                    logger.warning(f"Comando desconhecido: {cmd}")
+                    log_queue.put(("cmd_error", 0, f"Comando desconhecido: {cmd}"))
+            
+            except Exception as loop_err:
+                logger.error(f"Erro no loop: {loop_err}")
+                log_queue.put(("cmd_error", 0, f"Loop: {loop_err}"))
+        
+        # ---- Limpeza ao sair do loop ----
+        logger.info("Encerrando...")
+        try:
+            if browser and browser.is_connected():
+                await browser.close()
+            await pw.stop()
+            logger.info("Navegador fechado.")
+        except Exception:
+            pass
+        log_queue.put(("nav_status", 0, "desconectado"))
     
-    # Rodar o asyncio loop nesta thread
+    # Rodar o asyncio loop
     try:
-        asyncio.run(_agent_main())
+        asyncio.run(_agent_loop())
     except Exception as e:
-        log_queue.put(("log", logging.CRITICAL, f"Erro fatal na thread: {e}"))
+        log_queue.put(("log", logging.CRITICAL, f"Erro fatal: {e}"))
         log_queue.put(("done", 0, f"Erro fatal: {e}"))
 
 
 # =============================================================================
-# MAIN — PONTO DE ENTRADA
+# MAIN
 # =============================================================================
 def main():
     # TELA 1: Configuracao
@@ -844,26 +1057,27 @@ def main():
     gui_values = gui.run()
     
     if gui_values is None:
-        return  # Cancelou
+        return
     
     config = build_config(gui_values)
     
-    # Fila de comunicacao entre thread do agente e GUI
-    log_queue = queue.Queue()
+    # Filas de comunicacao
+    log_queue = queue.Queue()   # agente -> GUI (logs, status)
+    cmd_queue = queue.Queue()   # GUI -> agente (comandos)
     
-    # TELA 2: Janela principal
-    main_win = MainWindow(config, log_queue)
+    # TELA 2: Janela principal com controle manual
+    main_win = MainWindow(config, log_queue, cmd_queue)
     
-    # Iniciar agente em thread separada
+    # Iniciar agente em thread daemon
     agent_thread = threading.Thread(
         target=run_agent_thread,
-        args=(config, log_queue, main_win),
+        args=(config, log_queue, cmd_queue, main_win),
         daemon=True
     )
     agent_thread.start()
     main_win.agent_thread = agent_thread
     
-    # Rodar GUI principal (bloqueia ate fechar)
+    # GUI roda na main thread (bloqueia ate fechar)
     main_win.run()
 
 
