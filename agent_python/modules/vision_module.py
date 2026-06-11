@@ -109,7 +109,11 @@ REGRAS:
 6. Se popup com "cliente vulneravel" → popup_type = "vulnerable"
 7. Se popup com "script de atendimento" → popup_type = "script"
 8. confidence < 0.7 se a tela estiver confusa
-9. needs_human_review = true se NAO RECONHECE o popup""",
+9. needs_human_review = true se NAO RECONHECE o popup
+10. Se popup "Beneficios"/"Benefícios" com cards INSS e botoes "Selecionar" →
+    popup_type = "beneficios", suggested_action = "click_selecionar",
+    ESCOLHER o beneficio com MAIOR "Renda Bruta". Este popup aparece quando
+    o cliente tem multiplos beneficios e BLOQUEIA toda a tela ate selecionar um.""",
 
     "extract_products": """Analise esta tela de "Simulacao completa" do portal BMG.
 
@@ -194,6 +198,10 @@ No portal BMG, popups comuns incluem:
 - "Cliente vulneravel" / "Atencao" (alerta sobre cliente sensivel)
 - "Oferta disponivel" (notificacao de oferta)
 - "Finalizar Atendimento" (dialog de confirmacao)
+- "Beneficios" / "Benefícios" (IMPORTANTE: popup com cards de beneficios INSS do cliente.
+  Cada card mostra: Matricula, Entidade, Tipo de Beneficio, Renda Bruta, Base de Calculo,
+  e um botao "Selecionar". ACAO CORRETA: clicar "Selecionar" no beneficio com MAIOR Renda Bruta.
+  Este popup aparece quando o cliente tem mais de 1 beneficio INSS ativo.)
 - Erros de sistema
 - Sessao expirada
 
@@ -203,14 +211,14 @@ Retorne JSON:
     "popup_count": 0,
     "popups": [
         {
-            "type": "script|vulnerable|offer|confirmation|error|warning|info|unknown",
+            "type": "script|vulnerable|offer|confirmation|error|warning|info|beneficios|unknown",
             "title": "titulo do popup",
             "message": "mensagem principal",
-            "buttons": ["Fechar", "Confirmar"],
-            "close_action": "click_fechar|click_outside|click_x"
+            "buttons": ["Fechar", "Confirmar", "Selecionar"],
+            "close_action": "click_fechar|click_outside|click_x|click_selecionar"
         }
     ],
-    "suggested_action": "click_fechar|click_confirmar|click_outside|wait|human_review"
+    "suggested_action": "click_fechar|click_confirmar|click_selecionar|click_outside|wait|human_review"
 }""",
 }
 

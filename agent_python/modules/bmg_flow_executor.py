@@ -2349,16 +2349,34 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             await asyncio.sleep(3)
             await self._take_screenshot("balde_selected")
             
+            # (v6.5e) POPUP BENEFICIOS pode aparecer AQUI — logo apos carregar cliente
+            # Se o cliente tem multiplos beneficios INSS, o portal mostra popup ANTES
+            # de exibir os dados completos. Sem tratar, _verify_client_loaded falha.
+            benef_pre = await self._handle_beneficios_popup()
+            if benef_pre:
+                logger.info("  [BENEFICIOS] Popup tratado na fase de carregamento do cliente!")
+                await asyncio.sleep(3)  # Esperar portal carregar dados apos selecionar beneficio
+            
             # 3.6 (v5.8) VERIFICAR se cliente realmente carregou
             client_loaded = await self._verify_client_loaded()
             if not client_loaded:
                 logger.warning(f"  ALERTA: Sub-balde clicado mas NENHUM CLIENTE carregou!")
                 await self._take_screenshot("subbalde_no_client")
                 
-                # Retry: esperar mais (portal pode ser lento) e re-verificar
-                logger.info(f"  Esperando mais 5s para portal carregar...")
-                await asyncio.sleep(5)
-                client_loaded = await self._verify_client_loaded()
+                # (v6.5e) Retry 0: Checar popup Beneficios (pode ter aparecido agora)
+                benef_retry = await self._handle_beneficios_popup()
+                if benef_retry:
+                    logger.info("  [BENEFICIOS] Popup tratado no retry!")
+                    await asyncio.sleep(3)
+                    client_loaded = await self._verify_client_loaded()
+                
+                if not client_loaded:
+                    # Retry: esperar mais (portal pode ser lento) e re-verificar
+                    logger.info(f"  Esperando mais 5s para portal carregar...")
+                    await asyncio.sleep(5)
+                    # Checar beneficios de novo
+                    await self._handle_beneficios_popup()
+                    client_loaded = await self._verify_client_loaded()
                 
                 if not client_loaded:
                     # Retry 2: colapsar/expandir balde via JS puro e re-clicar
@@ -2373,6 +2391,9 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                     retry_clicked = await self._js_click_subbalde(nivel_2)
                     if retry_clicked:
                         await asyncio.sleep(4)
+                        # Checar beneficios mais uma vez
+                        await self._handle_beneficios_popup()
+                        await asyncio.sleep(2)
                         client_loaded = await self._verify_client_loaded()
                 
                 if not client_loaded:
@@ -2519,11 +2540,26 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 "3) Verificar se botao Simular esta visivel e habilitado."
             )
             
+            # (v6.5e) POPUP BENEFICIOS: verificar ANTES de qualquer outra acao
+            # Este popup aparece quando cliente tem multiplos beneficios INSS
+            # e BLOQUEIA toda a tela ate selecionar um
+            benef_inicio = await self._handle_beneficios_popup()
+            if benef_inicio:
+                logger.info("  [BENEFICIOS] Popup tratado no inicio do processamento!")
+                await asyncio.sleep(3)
+                # Re-analisar tela apos fechar popup de beneficios
+                analysis = await self._vision_analyze_and_act(
+                    "Popup de beneficios fechado. Analisar tela do cliente novamente."
+                )
+            
             # 4.1.1 Se Vision detectou popup, fechar
             if analysis.get("has_popup"):
                 popup_btn = analysis.get("popup_action", "OK")
                 logger.info(f"  [VISION AI] Popup detectado: '{analysis.get('popup_text', '?')}' → clicar '{popup_btn}'")
                 await self._close_all_popups()
+                await asyncio.sleep(1)
+                # Checar se era popup de beneficios
+                await self._handle_beneficios_popup()
                 await asyncio.sleep(1)
                 # Re-analisar apos fechar popup
                 analysis = await self._vision_analyze_and_act("Popup fechado. Analisar tela novamente.")
@@ -2962,135 +2998,224 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             return 0
 
     async def _handle_beneficios_popup(self) -> bool:
-        """(v6.5d) Detecta e trata o popup 'Benefícios' que aparece apos simular.
+        """(v6.5e) Detecta e trata o popup 'Beneficios' do portal BMG.
         
-        Este popup mostra 1 ou mais benefícios do cliente (INSS).
-        Cada um tem: Matrícula, Entidade, Renda Bruta, Base de Cálculo, 
-        Empréstimos Consignados, e um botão 'Selecionar'.
+        QUANDO APARECE:
+        - Apos selecionar sub-balde (cliente com multiplos beneficios INSS)
+        - Apos clicar Simular
+        - Durante espera da simulacao
+        - Em QUALQUER momento que o portal precisa saber qual beneficio usar
         
-        ESTRATEGIA: Clicar 'Selecionar' no benefício com MAIOR Renda Bruta.
-        Se todos tem Renda Bruta 0, clicar no primeiro.
+        ESTRUTURA DO POPUP (observada no portal real):
+        - Titulo/header "Beneficios"
+        - Cards lado a lado com: Matricula (barra laranja), Entidade INSS,
+          Tipo Beneficio, Renda Bruta, Base Calculo, Botao "Selecionar"
         
-        Returns:
-            True se encontrou e tratou o popup, False caso contrario
+        ESTRATEGIA: Clicar 'Selecionar' no beneficio com MAIOR Renda Bruta.
+        
+        APRENDIZADO (v6.5e): Chamado em 7+ pontos do fluxo para NUNCA travar.
         """
         try:
             result = await self.page.evaluate("""
                 () => {
-                    // Verificar se existe modal de Beneficios visivel
-                    const modals = document.querySelectorAll(
-                        '.modal.show, .modal[style*="display: block"], [role="dialog"]'
+                    // ================================================
+                    // EST.1: Buscar botoes "Selecionar" com contexto de Renda Bruta
+                    // ================================================
+                    const bodyText = document.body.innerText || '';
+                    const hasBenefText = /benef[ií]cios?/i.test(bodyText);
+                    const hasMatText = /matr[ií]cula/i.test(bodyText);
+                    const hasRendaText = /renda\\s*bruta/i.test(bodyText);
+                    
+                    if (!hasBenefText && !hasMatText && !hasRendaText) {
+                        return { found: false, reason: 'no_context_text' };
+                    }
+                    
+                    // Buscar TODOS os botoes/links "Selecionar" visiveis
+                    const allEls = document.querySelectorAll(
+                        'button, input[type="button"], input[type="submit"], ' +
+                        'a.btn, a[role="button"], [role="button"], .btn'
                     );
                     
-                    for (const modal of modals) {
-                        const modalText = (modal.innerText || '').toLowerCase();
-                        
-                        // Detectar especificamente o popup de Beneficios
-                        if (!modalText.includes('benefício') && 
-                            !modalText.includes('beneficio') &&
-                            !modalText.includes('benefícios') &&
-                            !modalText.includes('beneficios') &&
-                            !modalText.includes('matrícula') &&
-                            !modalText.includes('matricula:')) continue;
-                        
-                        // Verificar se tem botoes "Selecionar"
-                        const selecionarBtns = [];
-                        const allButtons = modal.querySelectorAll('button, input[type="button"], a.btn');
-                        
-                        for (const btn of allButtons) {
-                            const btnText = (btn.textContent || btn.value || '').trim().toLowerCase();
-                            if (btnText === 'selecionar' || btnText.includes('selecionar')) {
-                                const rect = btn.getBoundingClientRect();
-                                if (rect.width > 0 && rect.height > 0) {
-                                    // Buscar Renda Bruta associada a este beneficio
-                                    // Navegar para cima ate encontrar o card/container do beneficio
-                                    let container = btn.closest('.card, .panel, .col, [class*="beneficio"], [class*="mat-card"]');
-                                    if (!container) {
-                                        // Fallback: pegar o parent mais proximo que tem Renda Bruta
-                                        container = btn.parentElement;
-                                        for (let i = 0; i < 8 && container; i++) {
-                                            if ((container.innerText || '').includes('Renda Bruta')) break;
-                                            container = container.parentElement;
-                                        }
-                                    }
-                                    
-                                    let rendaBruta = 0;
-                                    if (container) {
-                                        const containerText = container.innerText || '';
-                                        const rendaMatch = containerText.match(/Renda\\s*Bruta[:\\s]*([\\d.,]+)/i);
-                                        if (rendaMatch) {
-                                            // Converter "3.852,29" para numero float
-                                            rendaBruta = parseFloat(
-                                                rendaMatch[1].replace(/\\./g, '').replace(',', '.')
-                                            ) || 0;
-                                        }
-                                    }
-                                    
-                                    selecionarBtns.push({
-                                        btn: btn,
-                                        rendaBruta: rendaBruta,
-                                        text: (container ? container.innerText : '').substring(0, 100)
-                                    });
-                                }
-                            }
-                        }
-                        
-                        if (selecionarBtns.length === 0) continue;
-                        
-                        // Ordenar por Renda Bruta (maior primeiro)
-                        selecionarBtns.sort((a, b) => b.rendaBruta - a.rendaBruta);
-                        
-                        // Clicar no melhor (maior Renda Bruta)
-                        const best = selecionarBtns[0];
-                        best.btn.click();
-                        
-                        return {
-                            found: true,
-                            total: selecionarBtns.length,
-                            selected_renda: best.rendaBruta,
-                            all_rendas: selecionarBtns.map(b => b.rendaBruta)
-                        };
-                    }
+                    const candidates = [];
                     
-                    // Fallback: verificar pelo texto "Beneficios" como titulo/header
-                    const headers = document.querySelectorAll('h1, h2, h3, h4, h5, .modal-title, .modal-header');
-                    for (const h of headers) {
-                        const ht = (h.textContent || '').trim().toLowerCase();
-                        if (ht.includes('benefício') || ht.includes('beneficio') ||
-                            ht.includes('benefícios') || ht.includes('beneficios')) {
-                            // Encontrou header, buscar botoes Selecionar no mesmo modal
-                            let modalContainer = h.closest('.modal, [role="dialog"], .modal-content');
-                            if (!modalContainer) modalContainer = h.parentElement?.parentElement?.parentElement;
+                    for (const el of allEls) {
+                        const elText = (el.textContent || el.value || '')
+                            .trim().toLowerCase().replace(/\\s+/g, ' ');
+                        
+                        if (elText !== 'selecionar') continue;
+                        
+                        // Checar visibilidade
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) continue;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden') continue;
+                        
+                        // Subir no DOM para encontrar card com Renda Bruta
+                        let container = el.parentElement;
+                        let rendaBruta = 0;
+                        let matricula = '';
+                        let tipoBenef = '';
+                        let found = false;
+                        
+                        for (let d = 0; d < 15 && container; d++) {
+                            const ct = container.innerText || '';
                             
-                            if (modalContainer) {
-                                const btns = modalContainer.querySelectorAll('button, input[type="button"]');
-                                for (const btn of btns) {
-                                    const bt = (btn.textContent || btn.value || '').trim().toLowerCase();
-                                    if (bt === 'selecionar' || bt.includes('selecionar')) {
-                                        const rect = btn.getBoundingClientRect();
-                                        if (rect.width > 0 && rect.height > 0) {
-                                            btn.click();
-                                            return { found: true, total: 1, selected_renda: -1, all_rendas: [-1] };
-                                        }
-                                    }
+                            if (ct.includes('Renda Bruta') || ct.includes('renda bruta') ||
+                                ct.includes('RENDA BRUTA')) {
+                                found = true;
+                                
+                                // Extrair Renda Bruta (formatos: "1.720,72" ou "R$ 1.720,72")
+                                const rm = ct.match(
+                                    /[Rr]enda\\s*[Bb]ruta[^\\d]*(\\d[\\d.]*,\\d{2})/
+                                );
+                                if (rm) {
+                                    rendaBruta = parseFloat(
+                                        rm[1].replace(/\\./g, '').replace(',', '.')
+                                    ) || 0;
                                 }
+                                
+                                // Extrair Matricula
+                                const mm = ct.match(/[Mm]atr[ií]cula[^\\d]*(\\d{5,})/);
+                                if (mm) matricula = mm[1];
+                                
+                                // Extrair tipo
+                                const tm = ct.match(
+                                    /[Tt]ipo\\s*de\\s*[Bb]enef[ií]cio[^:]*:\\s*([^\\n]+)/
+                                );
+                                if (tm) tipoBenef = tm[1].trim().substring(0, 60);
+                                
+                                break;
+                            }
+                            container = container.parentElement;
+                        }
+                        
+                        candidates.push({
+                            el: el,
+                            rendaBruta: rendaBruta,
+                            matricula: matricula,
+                            tipoBenef: tipoBenef,
+                            hasContext: found,
+                        });
+                    }
+                    
+                    if (candidates.length === 0) {
+                        // ================================================
+                        // EST.2: Buscar dentro de overlays/modals Angular/BMG
+                        // ================================================
+                        const overlays = document.querySelectorAll(
+                            '.modal.show, .modal.in, .modal[style*="display: block"], ' +
+                            '[role="dialog"], .cdk-overlay-pane, .mat-dialog-container, ' +
+                            '.modal-dialog, [class*="modal"][class*="show"]'
+                        );
+                        
+                        for (const ov of overlays) {
+                            const ovText = (ov.innerText || '').toLowerCase();
+                            if (!ovText.includes('selecionar')) continue;
+                            if (!ovText.includes('matrícula') && !ovText.includes('matricula') &&
+                                !ovText.includes('benefício') && !ovText.includes('beneficio') &&
+                                !ovText.includes('renda')) continue;
+                            
+                            const btns = ov.querySelectorAll('button, a, [role="button"]');
+                            for (const btn of btns) {
+                                const bt = (btn.textContent || '').trim().toLowerCase();
+                                if (bt !== 'selecionar') continue;
+                                const rect = btn.getBoundingClientRect();
+                                if (rect.width <= 0 || rect.height <= 0) continue;
+                                
+                                candidates.push({
+                                    el: btn,
+                                    rendaBruta: 0,
+                                    matricula: 'overlay',
+                                    tipoBenef: '',
+                                    hasContext: false,
+                                });
                             }
                         }
                     }
                     
-                    return { found: false };
+                    if (candidates.length === 0) {
+                        return { found: false, reason: 'no_selecionar_btns' };
+                    }
+                    
+                    // ================================================
+                    // DECISAO: Clicar no de MAIOR Renda Bruta
+                    // ================================================
+                    candidates.sort((a, b) => b.rendaBruta - a.rendaBruta);
+                    const best = candidates[0];
+                    
+                    try { best.el.scrollIntoView({behavior:'smooth', block:'center'}); } catch(e) {}
+                    best.el.focus();
+                    best.el.click();
+                    
+                    // Disparar eventos extras para Angular SPA
+                    try {
+                        best.el.dispatchEvent(new MouseEvent('mousedown', {bubbles:true}));
+                        best.el.dispatchEvent(new MouseEvent('mouseup', {bubbles:true}));
+                        best.el.dispatchEvent(new MouseEvent('click', {bubbles:true}));
+                    } catch(e) {}
+                    
+                    return {
+                        found: true,
+                        total: candidates.length,
+                        selected_renda: best.rendaBruta,
+                        selected_matricula: best.matricula,
+                        selected_tipo: best.tipoBenef,
+                        all_rendas: candidates.map(c => c.rendaBruta),
+                        all_matriculas: candidates.map(c => c.matricula),
+                    };
                 }
             """)
             
             if result and result.get("found"):
                 total = result.get("total", 1)
                 renda = result.get("selected_renda", 0)
+                matricula = result.get("selected_matricula", "?")
+                tipo = result.get("selected_tipo", "")
                 all_rendas = result.get("all_rendas", [])
+                all_mats = result.get("all_matriculas", [])
+                
                 logger.info(f"  [BENEFICIOS] Popup detectado com {total} beneficio(s)")
-                logger.info(f"  [BENEFICIOS] Rendas: {all_rendas}")
-                logger.info(f"  [BENEFICIOS] Selecionado: Renda Bruta R$ {renda:,.2f}" if renda > 0 
-                           else "  [BENEFICIOS] Selecionado: primeiro disponivel")
-                await asyncio.sleep(2)  # Esperar pagina carregar apos selecionar
+                logger.info(f"  [BENEFICIOS] Matriculas: {all_mats}")
+                logger.info(f"  [BENEFICIOS] Rendas Brutas: {all_rendas}")
+                if renda > 0:
+                    logger.info(f"  [BENEFICIOS] >>> SELECIONADO: Mat {matricula} | "
+                               f"Renda R$ {renda:,.2f} | {tipo}")
+                else:
+                    logger.info(f"  [BENEFICIOS] >>> SELECIONADO: primeiro (Mat {matricula})")
+                
+                await asyncio.sleep(3)
+                
+                # Verificar se popup fechou — se nao, tentar Playwright
+                try:
+                    still_there = await self.page.evaluate("""
+                        () => {
+                            const btns = document.querySelectorAll('button, a, [role="button"]');
+                            let count = 0;
+                            for (const b of btns) {
+                                const t = (b.textContent || '').trim().toLowerCase();
+                                if (t === 'selecionar') {
+                                    const r = b.getBoundingClientRect();
+                                    if (r.width > 0 && r.height > 0) count++;
+                                }
+                            }
+                            return count;
+                        }
+                    """)
+                    if still_there and still_there > 0:
+                        logger.warning(f"  [BENEFICIOS] Popup ainda aberto! Tentando Playwright...")
+                        try:
+                            sel_loc = self.page.locator(
+                                "button:has-text('Selecionar'), a:has-text('Selecionar')"
+                            ).first
+                            if await sel_loc.is_visible(timeout=2000):
+                                await sel_loc.click(timeout=5000)
+                                logger.info("  [BENEFICIOS] Click Playwright OK!")
+                                await asyncio.sleep(3)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                
                 return True
             
             return False
@@ -4185,6 +4310,13 @@ Retorne JSON:
                 if pre_popups > 0:
                     logger.info(f"  {pre_popups} popup(s) fechado(s) antes do cliente {client_num}")
                     await asyncio.sleep(1)
+                
+                # (v6.5e) POPUP BENEFICIOS: pode aparecer apos carregar qualquer cliente
+                # Tratar ANTES de process_current_client para nao atrapalhar
+                benef_pre_client = await self._handle_beneficios_popup()
+                if benef_pre_client:
+                    logger.info(f"  [BENEFICIOS] Popup tratado antes de processar cliente {client_num}")
+                    await asyncio.sleep(3)
 
                 # Processar cliente
                 result = await self.process_current_client()

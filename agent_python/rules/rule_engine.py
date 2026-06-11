@@ -467,6 +467,43 @@ class RuleEngine:
                 action=RuleAction.CLICK_FECHAR,
                 metadata={"bmg_popup": True},
             ),
+            Rule(
+                id="R021",
+                name="Selecao de Beneficios INSS (v6.5e)",
+                description=(
+                    "Popup 'Beneficios' que aparece quando o cliente tem multiplos "
+                    "beneficios INSS ativos. Mostra cards lado a lado com: Matricula, "
+                    "Entidade (INSS), Tipo de Beneficio, Renda Bruta, Base de Calculo, "
+                    "e botao 'Selecionar' em cada card. "
+                    "ACAO: Clicar 'Selecionar' no beneficio com MAIOR 'Renda Bruta'. "
+                    "Se Renda Bruta igual, clicar no primeiro. "
+                    "APRENDIZADO: Este popup pode aparecer ANTES de carregar dados "
+                    "do cliente, APOS clicar Simular, ou durante espera da simulacao. "
+                    "NUNCA ignorar — bloqueia toda a tela ate selecionar."
+                ),
+                priority=10,
+                patterns=[
+                    r"benef[ií]cios?\s*$",
+                    r"selecionar\s*$",
+                    r"renda\s+bruta",
+                    r"base\s+de\s+c[aá]lculo",
+                    r"matr[ií]cula.*selecionar",
+                    r"entidade.*inss.*selecionar",
+                    r"empr[eé]stimos?\s+consignados?",
+                    r"sit\.?\s*funcional",
+                    r"tipo\s+de\s+benef[ií]cio",
+                ],
+                popup_types=["beneficios", "info"],
+                action=RuleAction.CLICK_CONFIRMAR,
+                metadata={
+                    "close_button": "Selecionar",
+                    "bmg_popup": True,
+                    "strategy": "select_highest_renda_bruta",
+                    "auto_handle": True,
+                    "never_ignore": True,
+                    "learned_v6.5e": True,
+                },
+            ),
         ]
 
         # Adicionar regras BMG ao motor
