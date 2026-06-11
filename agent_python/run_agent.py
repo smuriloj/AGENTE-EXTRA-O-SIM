@@ -644,11 +644,20 @@ class MainWindow:
             self.tab_logs_btn.configure(bg=BG3, fg=FG2)
     
     def _add_client_row(self, data):
-        """Adiciona linha na tabela de clientes e na lista interna."""
-        self._client_counter += 1
+        """Adiciona linha na tabela de clientes e na lista interna.
         
+        v6.6: Protecao contra duplicatas — verifica CPF antes de inserir.
+        """
         # Extrair dados do dict
         cpf = data.get("cpf", "-")
+        
+        # v6.6: ANTI-DUPLICATA — se CPF ja existe, ignora
+        if cpf and cpf != "-":
+            for existing in self._clients_data:
+                if existing.get("cpf") == cpf:
+                    return  # Ja registrado, pular
+        
+        self._client_counter += 1
         nome = data.get("nome", "-")
         status = data.get("status", "-")
         
@@ -1097,7 +1106,8 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             pass
         
         for name in ["agent", "agent.flow", "agent.vision", "agent.excel",
-                      "agent.anti", "agent.rules"]:
+                      "agent.anti", "agent.rules", "agent.learning",
+                      "agent.bmg_flow"]:
             sub = logging.getLogger(name)
             sub.setLevel(logging.INFO)
             if not any(isinstance(h, QueueLogHandler) for h in sub.handlers):
@@ -1121,6 +1131,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             from modules.bmg_flow_executor import BMGFlowExecutor
             from modules.anti_detection import AntiDetection, HumanProfile
             from rules.rule_engine import RuleEngine
+            from modules.learning_engine import LearningEngine
         except ImportError as e:
             logger.error(f"Modulo nao encontrado: {e}")
             log_queue.put(("cmd_error", 0, f"Modulo {e} nao encontrado"))
@@ -1141,6 +1152,10 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
         rules = RuleEngine()
         stats = rules.get_stats()
         logger.info(f"Motor de regras: {stats['total_rules']} regras")
+        
+        # v6.6: LEARNING ENGINE — aprendizado persistente
+        learning = LearningEngine(data_dir=str(BASE_DIR / "data"))
+        logger.info(learning.get_intelligence_summary())
         
         profile = HumanProfile(typing_speed_wpm=45, typing_variance=0.3,
                                mouse_speed=1.0, pause_between_actions=(0.5, 2.0),
@@ -1180,12 +1195,20 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             
             flow = BMGFlowExecutor(page=page, vision_module=vision,
                                    excel_manager=excel, rule_engine=rules,
-                                   config=config, anti_detection=anti)
+                                   config=config, anti_detection=anti,
+                                   learning_engine=learning)
+            
+            # v6.6: CALLBACK — envia dados de cada cliente em TEMPO REAL para GUI
+            def _on_client_done(result):
+                """Callback chamado pelo BMGFlowExecutor apos cada cliente."""
+                _send_client_data(result, log_queue, logger)
+            
+            flow.set_client_callback(_on_client_done)
             
             main_window.running = True
             
             logger.info("=" * 55)
-            logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica...")
+            logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica (v6.6)...")
             logger.info("=" * 55)
             log_queue.put(("cmd_done", 0, "Navegador pronto. Iniciando modo automatico..."))
             
@@ -1310,7 +1333,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                 elif cmd == "sessao":
                     try:
                         logger.info("=" * 55)
-                        logger.info("  SESSAO COMPLETA — Modo automatico")
+                        logger.info("  SESSAO COMPLETA — Modo automatico (v6.6)")
                         logger.info("=" * 55)
                         log_queue.put(("status", 1, "EXECUTANDO"))
                         
@@ -1320,8 +1343,14 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                             max_clients=config["max_clients"],
                         )
                         
-                        # (v6.5d) Extrair dados dos clientes do summary
+                        # v6.6: Os dados ja foram enviados em TEMPO REAL via callback
+                        # Mas como fallback, verificamos se ficou algo pendente
                         client_results = summary.get("client_results", [])
+                        if not client_results:
+                            # Fallback: tentar chave "results" (compatibilidade)
+                            client_results = summary.get("results", [])
+                        
+                        # Enviar qualquer resultado que o callback pode ter perdido
                         for cr in client_results:
                             _send_client_data(cr, log_queue, logger)
                         

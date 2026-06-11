@@ -11,20 +11,23 @@
   5. SIMULAR → 6. EXTRAIR dados → 7. Escrever EXCEL →
   8. DESISTIR → 9. PROXIMO cliente
   
-  INTELIGENCIA:
-  =============
+  INTELIGENCIA (v6.6):
+  ====================
   - GPT-4o Vision para interpretar telas desconhecidas
-  - Motor de regras com 20 regras BMG-especificas
+  - Motor de regras com 21 regras BMG-especificas
   - Anti-deteccao (mouse Bezier, typing humano, fingerprint)
   - Recovery automatico (reload, re-login, session expiry)
   - Logs detalhados + screenshots em cada erro
+  - LEARNING ENGINE: aprendizado persistente (popups, erros, seletores, tempos)
+  - CLIENT CALLBACK: dados enviados em tempo real para GUI
   
   INTEGRACOES:
   ============
   - VisionModule (OpenAI GPT-4o real)
-  - RuleEngine (20 regras)
+  - RuleEngine (21 regras)
   - AntiDetection (mouse, typing, fingerprint)
   - ExcelManager (BALDES.xlsx)
+  - LearningEngine (aprendizado persistente em JSON)
 =============================================================================
 """
 
@@ -86,6 +89,7 @@ class BMGFlowExecutor:
         rule_engine,
         config: Dict,
         anti_detection=None,
+        learning_engine=None,
     ):
         self.page = page
         self.vision = vision_module
@@ -93,6 +97,13 @@ class BMGFlowExecutor:
         self.rules = rule_engine
         self.config = config
         self.anti = anti_detection
+        
+        # v6.6: LEARNING ENGINE — aprendizado persistente
+        self.learning = learning_engine
+        
+        # v6.6: CLIENT CALLBACK — envia dados de cada cliente em tempo real
+        # Callback assinatura: callback(client_result: ClientResult)
+        self._on_client_processed = None
         
         # Estado da sessao
         self.is_logged_in = False
@@ -525,17 +536,27 @@ IMPORTANTE:
             await self.page.fill(selector, "")
             await self.page.type(selector, text, delay=80)
 
-    async def _safe_click(self, selector: str, timeout: int = 10000) -> bool:
-        """Clica em elemento com tratamento de erro"""
+    async def _safe_click(self, selector: str, timeout: int = 10000,
+                          action_name: str = "") -> bool:
+        """Clica em elemento com tratamento de erro.
+        
+        v6.6: Registra no learning engine se o seletor funcionou ou nao.
+        """
         try:
             await self.page.wait_for_selector(selector, state="visible", timeout=timeout)
             if self.anti:
                 await self.anti.human_click_element(self.page, selector)
             else:
                 await self.page.click(selector)
+            # v6.6: Aprender que este seletor funciona
+            if self.learning and action_name:
+                self.learning.learn_selector(action_name, selector, True)
             return True
         except Exception as e:
             logger.warning(f"Falha ao clicar '{selector}': {e}")
+            # v6.6: Aprender que este seletor falhou
+            if self.learning and action_name:
+                self.learning.learn_selector(action_name, selector, False)
             return False
 
     async def _safe_click_text(self, text: str, timeout: int = 10000) -> bool:
@@ -2606,6 +2627,10 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             await self._human_delay(300, 600)
             
             simular_clicked = await self._scroll_and_find_button("Simular")
+            
+            # v6.6: Learning — registrar resultado do Simular
+            if self.learning:
+                self.learning.learn_strategy("click_simular", simular_clicked, "process_client")
 
             if not simular_clicked:
                 logger.error("  FALHA ao clicar SIMULAR")
@@ -3329,7 +3354,13 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             # v6.1: TELA DESCONHECIDA — todas as 7 estrategias falharam!
             if not closed:
-                logger.error("  ❌ TODAS AS 7 ESTRATEGIAS FALHARAM para fechar este popup!")
+                logger.error("  TODAS AS 7 ESTRATEGIAS FALHARAM para fechar este popup!")
+                # v6.6: Registrar falha no learning engine
+                if self.learning:
+                    self.learning.learn_popup(
+                        f"unknown_popup_attempt_{attempt + 1}", "all_7_strategies", 
+                        False, time_ms=0
+                    )
                 await self._save_unknown_screen(
                     context=f"Popup nao fechado (tentativa {attempt + 1} de {max_attempts})",
                     details="7 estrategias tentadas: Escape, Seletores CSS, JS botoes, "
@@ -3337,6 +3368,13 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                             "NENHUMA funcionou."
                 )
                 # Tentar seguir em frente mesmo assim (o popup pode nao bloquear)
+            else:
+                # v6.6: Registrar sucesso no learning engine
+                if self.learning:
+                    self.learning.learn_popup(
+                        f"popup_attempt_{attempt + 1}", "auto_close",
+                        True, time_ms=0
+                    )
             
             popups_closed += 1
             await asyncio.sleep(1)  # Esperar animacao do modal fechar
@@ -4122,9 +4160,13 @@ Retorne JSON:
             if not clicked:
                 logger.error("Nao encontrou botao DESISTIR")
                 await self._take_screenshot("desistir_not_found")
+                if self.learning:
+                    self.learning.learn_error("desistir_not_found", "click_desistir", "none", False)
                 return False
 
             logger.info("  >>> DESISTIR CLICADO!")
+            if self.learning:
+                self.learning.learn_strategy("click_desistir", True, "success")
 
             # Esperar dialog de confirmacao
             await asyncio.sleep(2)
@@ -4241,17 +4283,67 @@ Retorne JSON:
     # EXECUCAO DA SESSAO COMPLETA
     # =========================================================================
 
+    def set_client_callback(self, callback):
+        """Registra callback que sera chamado IMEDIATAMENTE apos cada cliente.
+        
+        v6.6: Isso permite que a GUI receba dados em TEMPO REAL,
+        sem esperar a sessao inteira terminar.
+        
+        Args:
+            callback: funcao(ClientResult) — chamada apos cada cliente processado
+        """
+        self._on_client_processed = callback
+        logger.info("[CALLBACK] Client callback registrado — dados em tempo real ativado!")
+
+    def _notify_client_processed(self, result: "ClientResult"):
+        """Notifica callback que um cliente foi processado.
+        
+        v6.6: Envia dados IMEDIATAMENTE para GUI + registra no learning engine.
+        """
+        # 1. Callback para GUI (tempo real)
+        if self._on_client_processed:
+            try:
+                self._on_client_processed(result)
+            except Exception as e:
+                logger.warning(f"[CALLBACK] Erro no callback: {e}")
+        
+        # 2. Learning engine (aprendizado)
+        if self.learning:
+            try:
+                self.learning.learn_client_result(
+                    cpf=result.cpf or "-",
+                    status=result.status or "unknown",
+                    num_products=len(result.produtos) if result.produtos else 0,
+                    duration_seconds=result.duration_seconds,
+                    had_popup=False,
+                )
+            except Exception as e:
+                logger.warning(f"[LEARNING] Erro ao registrar cliente: {e}")
+
     async def execute_full_session(
         self,
         nivel_1: str = "Crédito na Conta",
         nivel_2: str = "CNC Novo",
         max_clients: int = 100,
     ) -> Dict[str, Any]:
-        """Executa sessao completa de ativacao de leads"""
+        """Executa sessao completa de ativacao de leads.
+        
+        v6.6 MUDANCAS:
+        - Envia dados de CADA cliente via callback em TEMPO REAL
+        - Retorna 'client_results' na chave correta
+        - Integra LearningEngine para aprendizado persistente
+        - Recovery inteligente baseado em experiencias anteriores
+        """
         logger.info("=" * 80)
-        logger.info("INICIANDO SESSAO DE ATIVACAO DE LEADS")
+        logger.info("INICIANDO SESSAO DE ATIVACAO DE LEADS (v6.6)")
         logger.info(f"Balde: {nivel_1} -> {nivel_2}")
         logger.info(f"Max clientes: {max_clients}")
+        
+        # v6.6: Mostrar inteligencia acumulada
+        if self.learning:
+            self.learning.start_session()
+            logger.info(self.learning.get_intelligence_summary())
+        
         logger.info("=" * 80)
 
         session_start = datetime.now()
@@ -4260,8 +4352,18 @@ Retorne JSON:
         try:
             # FASE 1: Login
             if not self.is_logged_in:
-                if not await self.execute_login():
-                    return {"error": "Falha no login", "results": []}
+                login_start = datetime.now()
+                login_ok = await self.execute_login()
+                login_time = (datetime.now() - login_start).total_seconds()
+                
+                if self.learning:
+                    self.learning.learn_timing("login", login_time)
+                    self.learning.learn_strategy("login_cas", login_ok, "execute_full_session")
+                
+                if not login_ok:
+                    if self.learning:
+                        self.learning.learn_error("login_failed", "execute_full_session", "none", False)
+                    return {"error": "Falha no login", "results": [], "client_results": []}
 
             # FASE 2: Pular biometria
             await self.skip_biometric()
@@ -4271,24 +4373,39 @@ Retorne JSON:
             if concurrent:
                 logger.warning("ACESSO SIMULTANEO detectado pos-biometria!")
                 handled = await self._handle_concurrent_access()
+                if self.learning:
+                    self.learning.learn_error("concurrent_access", "pos_biometria", 
+                                              "handle_concurrent", handled)
                 if not handled:
-                    return {"error": "Acesso simultaneo nao resolvido", "results": []}
+                    return {"error": "Acesso simultaneo nao resolvido", "results": [], "client_results": []}
 
             # FASE 2.6: Fechar popups pos-login/biometria
             logger.info("Verificando popups pos-login...")
             popups_pre = await self._close_all_popups()
             if popups_pre > 0:
                 logger.info(f"  {popups_pre} popup(s) fechado(s) pos-login")
+                if self.learning:
+                    self.learning.learn_popup("pos_login_popup", "close_all", True)
 
             # FASE 3: Selecionar balde
-            if not await self.select_balde(nivel_1, nivel_2):
-                return {"error": "Falha ao selecionar balde", "results": []}
+            balde_start = datetime.now()
+            balde_ok = await self.select_balde(nivel_1, nivel_2)
+            if self.learning:
+                self.learning.learn_timing("select_balde", (datetime.now() - balde_start).total_seconds())
+                self.learning.learn_strategy("select_balde", balde_ok, f"{nivel_1}/{nivel_2}")
+            
+            if not balde_ok:
+                if self.learning:
+                    self.learning.learn_error("balde_failed", "execute_full_session", "none", False)
+                return {"error": "Falha ao selecionar balde", "results": [], "client_results": []}
 
             # FASE 4-8: Loop de processamento
             for client_num in range(1, max_clients + 1):
                 # VERIFICAR BROWSER VIVO antes de tudo
                 if not self.browser_alive or not await self._is_browser_alive():
                     logger.critical("BROWSER MORTO - encerrando sessao!")
+                    if self.learning:
+                        self.learning.learn_error("browser_died", "client_loop", "none", False)
                     break
 
                 logger.info(f"\n{'#' * 60}")
@@ -4299,7 +4416,11 @@ Retorne JSON:
                 if self._check_session_expiry():
                     logger.warning("Sessao proxima de expirar - refazendo login")
                     self.is_logged_in = False
-                    if not await self._recovery_full(nivel_1, nivel_2):
+                    recovery_ok = await self._recovery_full(nivel_1, nivel_2)
+                    if self.learning:
+                        self.learning.learn_error("session_expiry", "client_loop", 
+                                                  "recovery_full", recovery_ok)
+                    if not recovery_ok:
                         logger.critical("Recovery de sessao falhou!")
                         break
 
@@ -4316,21 +4437,39 @@ Retorne JSON:
                 benef_pre_client = await self._handle_beneficios_popup()
                 if benef_pre_client:
                     logger.info(f"  [BENEFICIOS] Popup tratado antes de processar cliente {client_num}")
+                    if self.learning:
+                        self.learning.learn_popup("beneficios_pre_client", "handle_beneficios", True)
                     await asyncio.sleep(3)
 
                 # Processar cliente
+                client_start = datetime.now()
                 result = await self.process_current_client()
                 
                 # (v5.7) DETECTAR: sem cliente carregado = re-selecionar balde
                 if result.status == "no_client_loaded":
                     logger.warning("  >>> SEM CLIENTE CARREGADO — re-selecionando balde...")
                     await self._take_screenshot("no_client_reselectbalde")
-                    if not await self.select_balde(nivel_1, nivel_2):
+                    reselect_ok = await self.select_balde(nivel_1, nivel_2)
+                    if self.learning:
+                        self.learning.learn_error("no_client_loaded", "client_loop",
+                                                  "reselect_balde", reselect_ok)
+                    if not reselect_ok:
                         logger.error("  Re-selecao de balde falhou — encerrando!")
                         break
                     continue  # Volta pro loop sem contar como cliente processado
                 
                 results.append(result)
+                
+                # ============================================================
+                # v6.6: ENVIAR DADOS DO CLIENTE EM TEMPO REAL (callback)
+                # ============================================================
+                self._notify_client_processed(result)
+                
+                # v6.6: Log detalhado do ClientResult para deteccao na GUI
+                logger.info(
+                    f"  >>> ClientResult(cpf='{result.cpf}', nome='{result.nome}', "
+                    f"status='{result.status}', produtos={len(result.produtos)})"
+                )
 
                 # Escrever no Excel
                 if result.success and result.produtos:
@@ -4349,11 +4488,19 @@ Retorne JSON:
                     write_result = self.excel.write_client_data(client_data)
                     if write_result.success:
                         logger.info(f"  Excel: {write_result.message}")
+                        if self.learning:
+                            self.learning.learn_strategy("excel_write", True, "success")
                     else:
                         logger.error(f"  Excel ERRO: {write_result.message}")
+                        if self.learning:
+                            self.learning.learn_strategy("excel_write", False, write_result.message)
 
-                # Pausa entre clientes
-                await self._human_delay(1000, 3000)
+                # Pausa entre clientes (v6.6: tempo adaptativo)
+                if self.learning:
+                    optimal_pause = self.learning.get_optimal_wait_time("pause_between_clients", 2.0)
+                    await self._human_delay(int(optimal_pause * 500), int(optimal_pause * 1500))
+                else:
+                    await self._human_delay(1000, 3000)
 
                 # Acao humana aleatoria
                 if self.anti:
@@ -4374,12 +4521,19 @@ Retorne JSON:
                     "Atendimento" in page_text and "Simulação" not in page_text
                 ):
                     logger.info("  Re-selecionando balde...")
-                    if not await self.select_balde(nivel_1, nivel_2):
+                    reselect_ok = await self.select_balde(nivel_1, nivel_2)
+                    if self.learning:
+                        self.learning.learn_error("balde_lost", "post_client",
+                                                  "reselect_balde", reselect_ok)
+                    if not reselect_ok:
                         logger.error("  Falha ao re-selecionar balde")
                         break
 
         except Exception as e:
             logger.critical(f"Erro fatal na sessao: {e}")
+            if self.learning:
+                self.learning.learn_error("fatal_session", "execute_full_session", 
+                                          "none", False)
             # v6.2: Salvar tela desconhecida mas NAO propagar excecao
             # O browser deve permanecer aberto para inspecao
             try:
@@ -4402,10 +4556,12 @@ Retorne JSON:
             "vision_calls": self.vision_calls,
             "balde": f"{nivel_1} -> {nivel_2}",
             "results": results,
+            # v6.6: CHAVE CORRETA que run_agent_thread espera!
+            "client_results": results,
         }
 
         logger.info("\n" + "=" * 80)
-        logger.info("SESSAO FINALIZADA")
+        logger.info("SESSAO FINALIZADA (v6.6)")
         logger.info(f"  Duracao: {summary['duration_formatted']}")
         logger.info(f"  Processados: {summary['total_processed']}")
         logger.info(f"  Sucesso: {summary['success']}")
@@ -4413,6 +4569,12 @@ Retorne JSON:
         logger.info(f"  Erros: {summary['errors']}")
         logger.info(f"  Vision calls: {summary['vision_calls']}")
         logger.info(f"  Telas desconhecidas: {len(self.unknown_screens)}")
+        
+        # v6.6: Inteligencia acumulada
+        if self.learning:
+            self.learning.end_session(summary)
+            logger.info(self.learning.get_intelligence_summary())
+        
         logger.info("=" * 80)
 
         # v6.1: RESUMO DE TELAS DESCONHECIDAS (para aprendizado)
