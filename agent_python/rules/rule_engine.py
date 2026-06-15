@@ -504,6 +504,39 @@ class RuleEngine:
                     "learned_v6.5e": True,
                 },
             ),
+
+            # R022: Campos Vermelhos — Banco Destino (v6.6)
+            Rule(
+                id="R022",
+                name="Campos Vermelhos - Banco Destino 318 (v6.6)",
+                description=(
+                    "Na tela de Identificacao do Cliente (simulacao), campos obrigatorios "
+                    "nao preenchidos ficam com borda VERMELHA. "
+                    "REGRA: Se 'Banco Destino' esta vermelho → preencher com 318 (BMG), "
+                    "clicar fora, e continuar para Simular. "
+                    "Se QUALQUER OUTRO campo esta vermelho → DESISTIR do cliente e ir "
+                    "para o proximo. Campos vermelhos indicam dados obrigatorios faltando "
+                    "que nao podem ser preenchidos automaticamente."
+                ),
+                priority=9,
+                patterns=[
+                    r"banco.?destino",
+                    r"campo.?obrigat[oó]rio",
+                    r"campo.?vermelho",
+                    r"identifica[cç][aã]o\s+do\s+cliente",
+                    r"required",
+                ],
+                popup_types=["validation", "form_error"],
+                action=RuleAction.FILL_FIELD,
+                metadata={
+                    "bmg_screen": True,
+                    "auto_handle": True,
+                    "never_ignore": True,
+                    "banco_destino_value": "318",
+                    "strategy": "fill_banco_destino_or_skip",
+                    "learned_v6.6": True,
+                },
+            ),
         ]
 
         # Adicionar regras BMG ao motor

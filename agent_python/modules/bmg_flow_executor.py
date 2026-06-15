@@ -2621,6 +2621,31 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             await self._close_bmg_known_popups()
             
             # ============================================
+            # 4.3.9 (v6.6) CAMPOS VERMELHOS — Banco Destino = 318, outros = desistir
+            # ============================================
+            logger.info("4.3.9 [v6.6] Verificando campos obrigatorios em vermelho...")
+            red_field_action = await self._handle_red_fields()
+            
+            if red_field_action == "skip_client":
+                # Campo vermelho que NAO eh Banco Destino — desistir do cliente
+                logger.warning("  CAMPO VERMELHO detectado (nao eh Banco Destino) — DESISTINDO do cliente!")
+                result.status = "skipped"
+                result.error_message = "Campo obrigatorio em vermelho (nao resolvivel)"
+                await self._smart_desistir()
+                self.clients_error += 1
+                result.duration_seconds = (datetime.now() - start_time).total_seconds()
+                # v6.6: Learning
+                if self.learning:
+                    self.learning.learn_strategy("red_field_skip", True, "campo_vermelho_outro")
+                return result
+            elif red_field_action == "banco_destino_filled":
+                logger.info("  Banco Destino preenchido com 318 — continuando para Simular!")
+                await asyncio.sleep(1)
+                # v6.6: Learning
+                if self.learning:
+                    self.learning.learn_strategy("red_field_banco_destino", True, "preenchido_318")
+
+            # ============================================
             # 4.4 CLICAR SIMULAR (scroll inteligente)
             # ============================================
             logger.info("4.4 Clicando SIMULAR...")
@@ -3990,6 +4015,341 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             logger.error(f"Erro ao extrair info do cliente: {e}")
         
         return info
+
+    # =========================================================================
+    # (v6.6) CAMPOS VERMELHOS — Deteccao e tratamento automatico
+    # =========================================================================
+    
+    async def _handle_red_fields(self) -> str:
+        """Detecta campos com borda vermelha na tela de identificacao do cliente.
+        
+        REGRAS:
+        - Se 'Banco Destino' esta vermelho/vazio → preenche com 318, clica fora, retorna 'banco_destino_filled'
+        - Se QUALQUER OUTRO campo esta vermelho → retorna 'skip_client'
+        - Se nenhum campo vermelho → retorna 'ok'
+        
+        DETECCAO: Campos obrigatorios no portal BMG ficam com borda vermelha/laranja
+        quando estao vazios ou invalidos. O CSS usa border-color ou classe de validacao.
+        """
+        try:
+            # JS: Detectar TODOS os campos com borda vermelha na pagina
+            red_fields_js = """
+            () => {
+                const results = [];
+                // Buscar todos inputs e selects visiveis
+                const fields = document.querySelectorAll('input[type="text"], input[type="number"], input:not([type]), select');
+                
+                for (const field of fields) {
+                    // Verificar se campo esta visivel
+                    const rect = field.getBoundingClientRect();
+                    if (rect.width === 0 || rect.height === 0) continue;
+                    
+                    const style = window.getComputedStyle(field);
+                    const borderColor = style.borderColor || '';
+                    const borderTopColor = style.borderTopColor || '';
+                    const borderBottomColor = style.borderBottomColor || '';
+                    const outlineColor = style.outlineColor || '';
+                    const bgColor = style.backgroundColor || '';
+                    
+                    // Verificar se a borda eh vermelha/laranja (indicador de campo obrigatorio)
+                    const allColors = [borderColor, borderTopColor, borderBottomColor, outlineColor].join(' ').toLowerCase();
+                    
+                    // Cores vermelhas/laranjas comuns em validacao
+                    const isRed = /rgb\\(\\s*2[0-5]\\d\\s*,\\s*[0-6]?\\d\\s*,\\s*[0-6]?\\d\\s*\\)/.test(allColors) ||
+                                  /rgb\\(\\s*2[0-5]\\d\\s*,\\s*[0-9]{1,2}\\s*,\\s*[0-9]{1,2}\\s*\\)/.test(allColors) ||
+                                  allColors.includes('red') ||
+                                  allColors.includes('rgb(255, 0, 0)') ||
+                                  allColors.includes('rgb(220, 53, 69)') ||
+                                  allColors.includes('rgb(255, 69, 0)') ||
+                                  allColors.includes('rgb(232, 76, 61)') ||
+                                  allColors.includes('#ff0000') ||
+                                  allColors.includes('#dc3545') ||
+                                  allColors.includes('#e84c3d');
+                    
+                    // Verificar tambem classes CSS de validacao
+                    const classes = field.className || '';
+                    const hasErrorClass = /\\b(error|invalid|has-error|is-invalid|ng-invalid|required-error|campo-obrigatorio)\\b/i.test(classes);
+                    
+                    // Verificar parent/wrapper tambem
+                    const parent = field.parentElement;
+                    const parentClasses = parent ? (parent.className || '') : '';
+                    const parentHasError = /\\b(has-error|is-invalid|error|required)\\b/i.test(parentClasses);
+                    
+                    // Verificar style inline de borda
+                    const inlineStyle = field.getAttribute('style') || '';
+                    const hasRedInline = /border.*?(red|#f|rgb\\(2[0-5])/i.test(inlineStyle);
+                    
+                    if (isRed || hasErrorClass || parentHasError || hasRedInline) {
+                        // Identificar o campo pelo label ou atributos
+                        let fieldName = '';
+                        
+                        // Buscar label associado
+                        const id = field.id;
+                        if (id) {
+                            const label = document.querySelector('label[for="' + id + '"]');
+                            if (label) fieldName = label.textContent.trim();
+                        }
+                        
+                        // Buscar label mais proximo (parent, sibling, anterior)
+                        if (!fieldName) {
+                            const prevSibling = field.previousElementSibling;
+                            if (prevSibling && prevSibling.tagName === 'LABEL') {
+                                fieldName = prevSibling.textContent.trim();
+                            }
+                        }
+                        if (!fieldName) {
+                            // Buscar texto do parent
+                            let p = field.parentElement;
+                            for (let i = 0; i < 3 && p; i++) {
+                                const labels = p.querySelectorAll('label, span.control-label, .form-label, strong');
+                                for (const lbl of labels) {
+                                    const t = lbl.textContent.trim();
+                                    if (t.length > 2 && t.length < 50) {
+                                        fieldName = t;
+                                        break;
+                                    }
+                                }
+                                if (fieldName) break;
+                                p = p.parentElement;
+                            }
+                        }
+                        
+                        // Fallback: placeholder, name, id
+                        if (!fieldName) fieldName = field.placeholder || field.name || field.id || 'unknown';
+                        
+                        results.push({
+                            fieldName: fieldName.replace(/[:\\*]/g, '').trim(),
+                            value: field.value || '',
+                            tagName: field.tagName,
+                            id: field.id || '',
+                            name: field.name || '',
+                            borderColor: borderColor,
+                            classes: classes,
+                            isBancoDestino: /banco.?destino/i.test(fieldName) || 
+                                          /banco.?destino/i.test(field.id || '') ||
+                                          /banco.?destino/i.test(field.name || '') ||
+                                          /bancodestino/i.test(field.id || '') ||
+                                          /cdBancoDestino/i.test(field.id || '') ||
+                                          /bancoDest/i.test(field.name || '')
+                        });
+                    }
+                }
+                return results;
+            }
+            """
+            
+            red_fields = await self.page.evaluate(red_fields_js)
+            
+            if not red_fields:
+                logger.info("  Nenhum campo vermelho detectado — OK")
+                return "ok"
+            
+            logger.info(f"  {len(red_fields)} campo(s) vermelho(s) detectado(s):")
+            for rf in red_fields:
+                logger.info(f"    - '{rf['fieldName']}' (id={rf['id']}, valor='{rf['value']}', bancoDestino={rf['isBancoDestino']})")
+            
+            # Separar: Banco Destino vs outros
+            banco_destino_fields = [f for f in red_fields if f.get("isBancoDestino")]
+            other_red_fields = [f for f in red_fields if not f.get("isBancoDestino")]
+            
+            # REGRA 1: Se tem campo vermelho que NAO eh Banco Destino → desistir
+            if other_red_fields:
+                field_names = [f['fieldName'] for f in other_red_fields]
+                logger.warning(f"  CAMPOS VERMELHOS NAO RESOLVIVEIS: {field_names}")
+                logger.warning("  >>> DECISAO: DESISTIR do cliente (campos obrigatorios faltando)")
+                
+                # v6.6: Learning — memorizar campos vermelhos problemáticos
+                if self.learning:
+                    for f in other_red_fields:
+                        self.learning.learn_error(
+                            "red_field_unresolvable",
+                            f"campo={f['fieldName']}",
+                            "skip_client",
+                            True
+                        )
+                return "skip_client"
+            
+            # REGRA 2: Se APENAS Banco Destino esta vermelho → preencher com 318
+            if banco_destino_fields:
+                logger.info("  >>> Banco Destino em vermelho — preenchendo com 318...")
+                
+                filled = await self._fill_banco_destino_318()
+                
+                if filled:
+                    logger.info("  >>> Banco Destino preenchido com 318 com sucesso!")
+                    # v6.6: Learning
+                    if self.learning:
+                        self.learning.learn_popup(
+                            "campo_vermelho_banco_destino",
+                            "fill_318",
+                            True,
+                            "318",
+                            0
+                        )
+                    return "banco_destino_filled"
+                else:
+                    logger.error("  >>> FALHA ao preencher Banco Destino!")
+                    if self.learning:
+                        self.learning.learn_popup(
+                            "campo_vermelho_banco_destino",
+                            "fill_318",
+                            False,
+                            "318",
+                            0
+                        )
+                    return "skip_client"
+            
+            return "ok"
+            
+        except Exception as e:
+            logger.warning(f"  Erro ao verificar campos vermelhos: {e}")
+            # Na duvida, continuar normalmente
+            return "ok"
+
+    async def _fill_banco_destino_318(self) -> bool:
+        """Preenche o campo 'Banco Destino' com 318 e clica fora para confirmar.
+        
+        O campo Banco Destino no portal BMG aceita codigo do banco.
+        318 = Banco BMG S.A.
+        
+        Apos preencher, clica fora (body) para acionar validacao do Angular.
+        """
+        try:
+            # Estrategia 1: Buscar por ID/name especifico do campo Banco Destino
+            banco_destino_selectors = [
+                "input[id*='bancoDestino' i]",
+                "input[id*='bancoDest' i]",
+                "input[id*='cdBancoDestino' i]",
+                "input[name*='bancoDestino' i]",
+                "input[name*='bancoDest' i]",
+                "input[name*='banco_destino' i]",
+            ]
+            
+            filled = False
+            for sel in banco_destino_selectors:
+                try:
+                    element = await self.page.query_selector(sel)
+                    if element and await element.is_visible():
+                        # Limpar e preencher
+                        await element.click()
+                        await asyncio.sleep(0.3)
+                        await element.fill("")  # Limpar
+                        await asyncio.sleep(0.2)
+                        await element.type("318", delay=100)  # Digitar humanamente
+                        await asyncio.sleep(0.5)
+                        filled = True
+                        logger.info(f"    Preenchido via selector: {sel}")
+                        break
+                except Exception:
+                    continue
+            
+            # Estrategia 2: JS — buscar campo com label "Banco Destino"
+            if not filled:
+                logger.info("    Tentando JS para encontrar campo Banco Destino...")
+                filled = await self.page.evaluate("""
+                () => {
+                    // Buscar por labels que contenham "Banco Destino"
+                    const labels = document.querySelectorAll('label, span, strong, div');
+                    for (const lbl of labels) {
+                        const text = lbl.textContent.trim().toLowerCase();
+                        if (text.includes('banco destino') || text.includes('banco dest')) {
+                            // Buscar input proximo (sibling, child, next element)
+                            let input = lbl.parentElement ? lbl.parentElement.querySelector('input') : null;
+                            if (!input) input = lbl.nextElementSibling;
+                            if (!input || input.tagName !== 'INPUT') {
+                                // Buscar no proximo container
+                                const parent = lbl.closest('.form-group, .col-md-2, .col-md-3, .col-sm-2, [class*=col]');
+                                if (parent) input = parent.querySelector('input');
+                            }
+                            if (input && input.tagName === 'INPUT') {
+                                input.focus();
+                                input.value = '';
+                                // Simular evento de input para Angular detectar
+                                input.dispatchEvent(new Event('focus', {bubbles: true}));
+                                input.value = '318';
+                                input.dispatchEvent(new Event('input', {bubbles: true}));
+                                input.dispatchEvent(new Event('change', {bubbles: true}));
+                                input.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));
+                                return true;
+                            }
+                        }
+                    }
+                    
+                    // Fallback: buscar inputs com borda vermelha perto de "Banco Destino"
+                    const allInputs = document.querySelectorAll('input');
+                    for (const inp of allInputs) {
+                        const style = window.getComputedStyle(inp);
+                        const bc = (style.borderColor || '').toLowerCase();
+                        const isRed = bc.includes('255, 0') || bc.includes('220, 53') || bc.includes('red');
+                        if (isRed) {
+                            // Verificar se o parent/wrapper contem texto "Banco Destino"
+                            let p = inp.parentElement;
+                            for (let i = 0; i < 4 && p; i++) {
+                                if (/banco.?destino/i.test(p.textContent || '')) {
+                                    inp.focus();
+                                    inp.value = '318';
+                                    inp.dispatchEvent(new Event('input', {bubbles: true}));
+                                    inp.dispatchEvent(new Event('change', {bubbles: true}));
+                                    return true;
+                                }
+                                p = p.parentElement;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                """)
+                if filled:
+                    logger.info("    Preenchido via JS (label search)")
+            
+            if not filled:
+                logger.error("    NAO encontrou campo Banco Destino!")
+                return False
+            
+            # Clicar FORA do campo para acionar validacao Angular
+            await asyncio.sleep(0.5)
+            logger.info("    Clicando fora do campo para validar...")
+            
+            # Clicar em area neutra (body ou header)
+            try:
+                await self.page.click("body", position={"x": 400, "y": 200})
+            except Exception:
+                try:
+                    await self.page.evaluate("document.activeElement.blur()")
+                except Exception:
+                    pass
+            
+            await asyncio.sleep(1)
+            
+            # Verificar se o campo ainda esta vermelho (pode precisar esperar validacao)
+            still_red = await self.page.evaluate("""
+            () => {
+                const inputs = document.querySelectorAll('input');
+                for (const inp of inputs) {
+                    // Verificar se eh o campo que acabamos de preencher
+                    if (inp.value === '318') {
+                        const style = window.getComputedStyle(inp);
+                        const bc = (style.borderColor || '').toLowerCase();
+                        const isStillRed = bc.includes('255, 0') || bc.includes('220, 53') || bc.includes('red');
+                        return isStillRed;
+                    }
+                }
+                return false;
+            }
+            """)
+            
+            if still_red:
+                logger.warning("    Campo ainda vermelho apos preencher — pode precisar de tab/enter")
+                # Tentar Tab para mover foco e acionar validacao
+                await self.page.keyboard.press("Tab")
+                await asyncio.sleep(1)
+            
+            logger.info("    Banco Destino = 318 — pronto para Simular!")
+            return True
+            
+        except Exception as e:
+            logger.error(f"    Erro ao preencher Banco Destino: {e}")
+            return False
 
     async def _check_simular_enabled(self) -> bool:
         """Verifica se SIMULAR esta habilitado"""

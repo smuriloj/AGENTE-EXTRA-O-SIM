@@ -113,7 +113,12 @@ REGRAS:
 10. Se popup "Beneficios"/"Benefícios" com cards INSS e botoes "Selecionar" →
     popup_type = "beneficios", suggested_action = "click_selecionar",
     ESCOLHER o beneficio com MAIOR "Renda Bruta". Este popup aparece quando
-    o cliente tem multiplos beneficios e BLOQUEIA toda a tela ate selecionar um.""",
+    o cliente tem multiplos beneficios e BLOQUEIA toda a tela ate selecionar um.
+11. Se tela "Identificacao do Cliente" com campo "Banco Destino" em VERMELHO (borda vermelha/laranja) →
+    screen_type = "client_data", notes = "campo_vermelho_banco_destino",
+    suggested_action = "fill_banco_destino_318". O campo deve ser preenchido com "318" (BMG).
+    Se QUALQUER OUTRO campo esta com borda vermelha → notes = "campo_vermelho_outro",
+    suggested_action = "click_desistir" (desistir do cliente).""",
 
     "extract_products": """Analise esta tela de "Simulacao completa" do portal BMG.
 
