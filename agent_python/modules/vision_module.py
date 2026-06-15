@@ -134,7 +134,21 @@ REGRAS:
     popup_message = "Cliente vulneravel + Banco Destino vermelho",
     suggested_action = "click_fechar", notes = "vulneravel_fechar_depois_fill_banco_destino_318".
     ACAO: 1) Clicar "Fechar" no popup. 2) Preencher Banco Destino com 318.
-    3) Se nao conseguir, DESISTIR. NUNCA ficar parado.""",
+    3) Se nao conseguir, DESISTIR. NUNCA ficar parado.
+14. Se tela "Identificacao do Cliente" com campo "UF do Beneficio" em VERMELHO (borda vermelha)
+    e SELECT mostrando "-- Selecione --" (vazio) →
+    screen_type = "client_data", notes = "campo_vermelho_uf_beneficio",
+    suggested_action = "fill_uf_beneficio_sao_paulo".
+    ACAO: Tentar selecionar "SAO PAULO" no dropdown SELECT. Se nao encontrar a opcao,
+    DESISTIR do cliente e seguir para o proximo.
+    REGRA: "ele tenta achar SAO PAULO caso nao consiga desiste e segue a vida."
+15. Se tela "Identificacao do Cliente" com campo "Banco Destino" mostrando valor DIFERENTE de 318
+    (ex: 237 = Bradesco, 341 = Itau, qualquer valor != 318) mesmo que NAO esteja vermelho →
+    screen_type = "client_data", notes = "banco_destino_valor_errado",
+    suggested_action = "fill_banco_destino_318".
+    ACAO: SOBRESCREVER com 318. BANCO DESTINO EH SEMPRE 318, SEMPRE!
+    O campo pode ter sido pre-preenchido pelo portal com outro banco (ex: 237).
+    Nao importa se esta vermelho ou nao — o valor DEVE ser 318.""",
 
     "extract_products": """Analise esta tela de "Simulacao completa" do portal BMG.
 
@@ -224,6 +238,8 @@ No portal BMG, popups comuns incluem:
   Cada card mostra: Matricula, Entidade, Tipo de Beneficio, Renda Bruta, Base de Calculo,
   e um botao "Selecionar". ACAO CORRETA: clicar "Selecionar" no beneficio com MAIOR Renda Bruta.
   Este popup aparece quando o cliente tem mais de 1 beneficio INSS ativo.)
+- "UF do Beneficio" em vermelho (SELECT dropdown vazio "-- Selecione --". ACAO: selecionar "SAO PAULO", se nao achar desistir)
+- "Banco Destino" com valor errado (ex: 237 Bradesco ao inves de 318 BMG. ACAO: SEMPRE sobrescrever com 318)
 - Erros de sistema
 - Sessao expirada
 

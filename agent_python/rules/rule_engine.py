@@ -21,6 +21,7 @@
   - R022: Campos Vermelhos - Banco Destino 318 → FILL_FIELD
   - R023: Protocolo em Atendimento → CONTINUAR + DESISTIR
   - R024: Cliente Vulneravel + Banco Destino → FECHAR + FILL 318
+  - R025: UF do Beneficio Vazio → SELECIONAR SAO PAULO ou DESISTIR
   
   FILOSOFIA:
   - Se reconhece → executa a regra
@@ -607,6 +608,42 @@ class RuleEngine:
                     "post_action": "check_banco_destino_318",
                     "strategy": "fechar_then_fill_banco_destino",
                     "learned_v6.6": True,
+                },
+            ),
+
+            # R025: UF do Beneficio em vermelho — selecionar SAO PAULO (v6.7)
+            Rule(
+                id="R025",
+                name="UF do Beneficio Vazio/Vermelho — SAO PAULO (v6.7)",
+                description=(
+                    "Campo 'UF do Beneficio' eh um SELECT dropdown que aparece em vermelho "
+                    "com opcao '-- Selecione --' (vazio). Este campo fica na tela de "
+                    "Identificacao do Cliente, entre 'Data Beneficio/Admissao' e 'Regra de Pagamento'. "
+                    "ACAO: 1) Tentar selecionar 'SAO PAULO' no dropdown. "
+                    "2) Se nao encontrar SAO PAULO, DESISTIR do cliente e seguir. "
+                    "REGRA DO SERGIO: 'ele tenta achar SAO PAULO caso nao consiga desiste e segue a vida.' "
+                    "NUNCA ficar parado em campo SELECT vazio."
+                ),
+                priority=9,
+                patterns=[
+                    r"uf\s+do\s+benef[ií]cio",
+                    r"uf\s*benef",
+                    r"selecione.*uf",
+                    r"uf.*selecione",
+                    r"campo.*uf.*vermelho",
+                    r"campo.*uf.*obrigat",
+                ],
+                popup_types=["validation", "field_error", "red_field"],
+                action=RuleAction.FILL_FIELD,
+                metadata={
+                    "bmg_field": True,
+                    "auto_handle": True,
+                    "field_type": "select",
+                    "field_name": "UF do Beneficio",
+                    "fill_value": "SAO PAULO",
+                    "fallback_action": "desistir",
+                    "strategy": "try_sao_paulo_or_desistir",
+                    "learned_v6.7": True,
                 },
             ),
         ]

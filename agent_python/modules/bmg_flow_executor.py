@@ -2646,9 +2646,22 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             await self._close_bmg_known_popups()
             
             # ============================================
-            # 4.3.9 (v6.6) CAMPOS VERMELHOS — Banco Destino = 318, outros = desistir
+            # 4.3.8 (v6.7) VERIFICACAO PROATIVA: BANCO DESTINO = 318 SEMPRE!
+            # Roda ANTES do check de campos vermelhos!
+            # Se Banco Destino tem 237 (Bradesco) ou qualquer valor != 318,
+            # CORRIGE IMEDIATAMENTE — mesmo que campo NAO esteja vermelho.
             # ============================================
-            logger.info("4.3.9 [v6.6] Verificando campos obrigatorios em vermelho...")
+            logger.info("4.3.8 [v6.7] VERIFICACAO PROATIVA: Banco Destino DEVE ser 318...")
+            banco_ok = await self._always_ensure_banco_destino_318()
+            if not banco_ok:
+                logger.warning("  FALHA ao garantir Banco Destino = 318 — tentando continuar...")
+            
+            # ============================================
+            # 4.3.9 (v6.7) CAMPOS VERMELHOS — resolver autofix ou desistir
+            # Agora detecta INPUTs + SELECTs, classifica:
+            #   Banco Destino → 318, UF Beneficio → SAO PAULO, outros → desistir
+            # ============================================
+            logger.info("4.3.9 [v6.7] Verificando campos obrigatorios em vermelho...")
             red_field_action = await self._handle_red_fields()
             
             if red_field_action == "skip_client":
@@ -4310,27 +4323,448 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             logger.error(f"  [ESCAPE] Erro critico: {e}")
             return False
 
+    async def _always_ensure_banco_destino_318(self) -> bool:
+        """REGRA ABSOLUTA: Banco Destino EH SEMPRE 318, SEMPRE!
+        
+        Este metodo eh chamado ANTES de qualquer check de campos vermelhos.
+        Verifica o valor ATUAL do campo Banco Destino — INDEPENDENTE de estar
+        vermelho ou nao. Se nao eh 318, SOBRESCREVE com 318.
+        
+        PROBLEMA RESOLVIDO:
+        Antes, o robo so agia quando Banco Destino tinha borda vermelha.
+        Se o portal pre-preenchia com 237 (Bradesco), o campo NAO ficava vermelho
+        (tinha valor valido), e o robo NUNCA corrigia.
+        
+        AGORA: SEMPRE verifica. Se valor != 318, forca 318.
+        """
+        try:
+            logger.info("    [v6.7] VERIFICACAO PROATIVA: Banco Destino SEMPRE = 318...")
+            
+            # Ler valor ATUAL do campo Banco Destino (independente de cor da borda)
+            banco_check = await self.page.evaluate("""
+            () => {
+                // FASE 1: Buscar por label "Banco Destino"
+                const allElements = document.querySelectorAll('label, span, strong, div, p, td, th, legend');
+                
+                for (const el of allElements) {
+                    const directText = Array.from(el.childNodes)
+                        .filter(n => n.nodeType === Node.TEXT_NODE)
+                        .map(n => n.textContent.trim())
+                        .join(' ')
+                        .toLowerCase();
+                    
+                    const fullText = (el.textContent || '').trim().toLowerCase();
+                    
+                    const isBancoDestino = directText.includes('banco destino') || 
+                                           directText.includes('banco dest') ||
+                                           (fullText.includes('banco destino') && fullText.length < 50);
+                    const isBancoOrigem = directText.includes('banco origem') || 
+                                          directText.includes('banco orig');
+                    
+                    if (!isBancoDestino || isBancoOrigem) continue;
+                    
+                    // Encontrou label — buscar o input
+                    let container = el.closest('.form-group, [class*="col-"]');
+                    if (container) {
+                        const inputs = container.querySelectorAll('input[type="text"], input[type="number"], input[type="search"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+                        for (const inp of inputs) {
+                            const rect = inp.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0 && !inp.disabled && !inp.readOnly) {
+                                return { found: true, value: inp.value || '', id: inp.id || '', name: inp.name || '' };
+                            }
+                        }
+                    }
+                    
+                    // Fallback: irmao do label
+                    let next = el.nextElementSibling;
+                    for (let i = 0; i < 5 && next; i++) {
+                        if (next.tagName === 'INPUT' && !next.disabled) {
+                            return { found: true, value: next.value || '', id: next.id || '', name: next.name || '' };
+                        }
+                        const innerInput = next.querySelector('input:not([disabled]):not([type="hidden"])');
+                        if (innerInput) {
+                            const rect = innerInput.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                return { found: true, value: innerInput.value || '', id: innerInput.id || '', name: innerInput.name || '' };
+                            }
+                        }
+                        next = next.nextElementSibling;
+                    }
+                }
+                
+                // FASE 2: Buscar por atributos diretos
+                const selectors = [
+                    'input[id*="bancoDestino" i]', 'input[id*="bancoDest" i]',
+                    'input[id*="cdBancoDestino" i]', 'input[name*="bancoDestino" i]',
+                    'input[name*="bancoDest" i]', 'input[name*="banco_destino" i]',
+                    'input[ng-model*="bancoDestino" i]', 'input[ng-model*="bancoDest" i]',
+                    'input[formcontrolname*="bancoDestino" i]', 'input[formcontrolname*="bancoDest" i]'
+                ];
+                for (const sel of selectors) {
+                    const inp = document.querySelector(sel);
+                    if (inp && !inp.disabled) {
+                        const rect = inp.getBoundingClientRect();
+                        if (rect.width > 0 && rect.height > 0) {
+                            return { found: true, value: inp.value || '', id: inp.id || '', name: inp.name || '' };
+                        }
+                    }
+                }
+                
+                // FASE 3: Buscar por Banco Origem e achar o proximo (Banco Destino vem depois)
+                const allInputs = Array.from(document.querySelectorAll('input'));
+                for (let i = 0; i < allInputs.length; i++) {
+                    const val = allInputs[i].value;
+                    if (['341', '033', '104', '001', '237', '745', '077'].includes(val)) {
+                        let p = allInputs[i].parentElement;
+                        let isBancoOrigem = false;
+                        for (let j = 0; j < 4 && p; j++) {
+                            if (/banco.?origem/i.test(p.textContent || '')) {
+                                isBancoOrigem = true; break;
+                            }
+                            p = p.parentElement;
+                        }
+                        if (isBancoOrigem) {
+                            // Proximo input editavel = Banco Destino
+                            for (let k = i + 1; k < allInputs.length; k++) {
+                                const nextInp = allInputs[k];
+                                if (nextInp.disabled || nextInp.readOnly) continue;
+                                const rect = nextInp.getBoundingClientRect();
+                                if (rect.width === 0 || rect.height === 0) continue;
+                                return { found: true, value: nextInp.value || '', id: nextInp.id || '', name: nextInp.name || '' };
+                            }
+                        }
+                    }
+                }
+                
+                return { found: false, value: '', id: '', name: '' };
+            }
+            """)
+            
+            if not banco_check or not banco_check.get("found"):
+                logger.info("    Campo Banco Destino nao encontrado na pagina (pode nao ser tela de identificacao)")
+                return True  # Nao eh erro — pode estar em outra tela
+            
+            current_value = (banco_check.get("value") or "").strip()
+            logger.info(f"    Banco Destino atual = '{current_value}' (id='{banco_check.get('id')}', name='{banco_check.get('name')}')")
+            
+            # JA EH 318? Perfeito, nada a fazer
+            if current_value == "318":
+                logger.info("    Banco Destino JA eh 318 — PERFEITO!")
+                return True
+            
+            # NAO EH 318! Precisa corrigir (pode ser 237, vazio, ou qualquer outro valor)
+            if current_value:
+                logger.warning(f"    !!! BANCO DESTINO = '{current_value}' — ERRADO! Deveria ser 318. CORRIGINDO...")
+            else:
+                logger.info("    Banco Destino vazio — preenchendo com 318...")
+            
+            # Chamar _fill_banco_destino_318() para forcar o valor correto
+            filled = await self._fill_banco_destino_318()
+            
+            if filled:
+                logger.info("    BANCO DESTINO CORRIGIDO para 318!")
+                if self.learning:
+                    self.learning.learn_strategy(
+                        "banco_destino_proativo",
+                        True,
+                        f"corrigido_de_{current_value}_para_318"
+                    )
+                return True
+            else:
+                logger.error("    FALHA ao corrigir Banco Destino para 318!")
+                if self.learning:
+                    self.learning.learn_error(
+                        "banco_destino_proativo_falha",
+                        f"valor_atual={current_value}",
+                        "tentou_fill_318",
+                        False
+                    )
+                return False
+                
+        except Exception as e:
+            logger.warning(f"    Erro na verificacao proativa Banco Destino: {e}")
+            # Na duvida, tentar preencher mesmo assim
+            try:
+                return await self._fill_banco_destino_318()
+            except Exception:
+                return False
+
+    async def _fill_uf_beneficio_sao_paulo(self) -> bool:
+        """Preenche o campo 'UF do Beneficio' com SAO PAULO.
+        
+        ESTRUTURA REAL DO CAMPO NO PORTAL BMG:
+        - Eh um SELECT dropdown (nao input de texto!)
+        - Label "UF do Beneficio:" fica ACIMA
+        - Opcao default: "-- Selecione --" (valor vazio)
+        - Opcoes sao estados brasileiros: "SAO PAULO", "RIO DE JANEIRO", etc.
+        - Pode usar texto sem acento: "SAO PAULO" (nao "SÃO PAULO")
+        
+        REGRA DO SERGIO: "ele tenta achar SAO PAULO caso nao consiga desiste e segue a vida"
+        """
+        try:
+            logger.info("    [v6.7] Preenchendo UF do Beneficio com SAO PAULO...")
+            
+            # ESTRATEGIA 1: JS — buscar SELECT perto de label "UF do Beneficio"
+            result = await self.page.evaluate("""
+            () => {
+                // Buscar label "UF do Beneficio"
+                const allElements = document.querySelectorAll('label, span, strong, div, p, td, th, legend');
+                let targetSelect = null;
+                
+                for (const el of allElements) {
+                    const text = (el.textContent || '').toLowerCase().trim();
+                    
+                    // Detectar label "UF do Beneficio" (com ou sem acento)
+                    const isUfBenef = text.includes('uf do benef') || 
+                                      text.includes('uf benefi') ||
+                                      text.includes('uf do benefício') ||
+                                      text.includes('uf do beneficio') ||
+                                      (text.includes('uf') && text.includes('benef') && text.length < 40);
+                    
+                    if (!isUfBenef) continue;
+                    
+                    // Encontrou label — buscar SELECT proximo
+                    // Tentativa A: Dentro do mesmo container (form-group/col)
+                    let container = el.closest('.form-group, [class*="col-"]');
+                    if (container) {
+                        const selects = container.querySelectorAll('select');
+                        for (const sel of selects) {
+                            const rect = sel.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0 && !sel.disabled) {
+                                targetSelect = sel;
+                                break;
+                            }
+                        }
+                    }
+                    
+                    // Tentativa B: Irmao do label
+                    if (!targetSelect) {
+                        let next = el.nextElementSibling;
+                        for (let i = 0; i < 5 && next; i++) {
+                            if (next.tagName === 'SELECT' && !next.disabled) {
+                                targetSelect = next;
+                                break;
+                            }
+                            const innerSelect = next.querySelector('select:not([disabled])');
+                            if (innerSelect) {
+                                const rect = innerSelect.getBoundingClientRect();
+                                if (rect.width > 0 && rect.height > 0) {
+                                    targetSelect = innerSelect;
+                                    break;
+                                }
+                            }
+                            next = next.nextElementSibling;
+                        }
+                    }
+                    
+                    // Tentativa C: Subir 2 niveis e buscar
+                    if (!targetSelect && el.parentElement) {
+                        let p = el.parentElement;
+                        for (let level = 0; level < 3 && p; level++) {
+                            const sel = p.querySelector('select:not([disabled])');
+                            if (sel) {
+                                const rect = sel.getBoundingClientRect();
+                                if (rect.width > 0 && rect.height > 0) {
+                                    targetSelect = sel;
+                                    break;
+                                }
+                            }
+                            p = p.parentElement;
+                        }
+                    }
+                    
+                    if (targetSelect) break;
+                }
+                
+                // FASE 2: Fallback — buscar SELECT com classes/atributos de UF
+                if (!targetSelect) {
+                    const selectors = [
+                        'select[id*="ufBenef" i]', 'select[id*="uf_benef" i]',
+                        'select[id*="ufDobenef" i]', 'select[id*="cdUf" i]',
+                        'select[name*="ufBenef" i]', 'select[name*="uf_benef" i]',
+                        'select[ng-model*="ufBenef" i]', 'select[ng-model*="uf" i]',
+                        'select[formcontrolname*="ufBenef" i]', 'select[formcontrolname*="uf" i]'
+                    ];
+                    for (const sel of selectors) {
+                        const elem = document.querySelector(sel);
+                        if (elem && !elem.disabled) {
+                            const rect = elem.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                targetSelect = elem;
+                                break;
+                            }
+                        }
+                    }
+                }
+                
+                // FASE 3: Buscar SELECT vermelho/invalido (borda vermelha)
+                if (!targetSelect) {
+                    const allSelects = document.querySelectorAll('select');
+                    for (const sel of allSelects) {
+                        if (sel.disabled) continue;
+                        const rect = sel.getBoundingClientRect();
+                        if (rect.width === 0 || rect.height === 0) continue;
+                        
+                        const style = window.getComputedStyle(sel);
+                        const bc = [style.borderColor, style.borderTopColor, style.borderBottomColor,
+                                    style.borderLeftColor, style.borderRightColor].join(' ').toLowerCase();
+                        const isRed = bc.includes('255, 0') || bc.includes('220, 53') || bc.includes('red') ||
+                                      bc.includes('232, 76') || bc.includes('#dc3545');
+                        const classes = sel.className || '';
+                        const hasError = /\\b(error|invalid|has-error|is-invalid|ng-invalid)\\b/i.test(classes);
+                        
+                        // SELECT vermelho + tem opcoes de UF (estados)
+                        if (isRed || hasError) {
+                            const options = Array.from(sel.options).map(o => o.text.toLowerCase());
+                            const hasUfOptions = options.some(o => 
+                                o.includes('paulo') || o.includes('janeiro') || 
+                                o.includes('minas') || o.includes('bahia') ||
+                                o === 'sp' || o === 'rj' || o === 'mg'
+                            );
+                            if (hasUfOptions) {
+                                targetSelect = sel;
+                                break;
+                            }
+                        }
+                    }
+                }
+                
+                if (!targetSelect) return { found: false, reason: 'SELECT nao encontrado' };
+                
+                // SELECIONAR "SAO PAULO" — buscar opcao correta
+                const options = targetSelect.options;
+                let selectedIndex = -1;
+                const searchTerms = ['são paulo', 'sao paulo', 'sp', 's.paulo', 'spaulo'];
+                
+                for (let i = 0; i < options.length; i++) {
+                    const optText = options[i].text.toLowerCase().trim();
+                    const optValue = (options[i].value || '').toLowerCase().trim();
+                    
+                    // Buscar match exato ou parcial
+                    for (const term of searchTerms) {
+                        if (optText === term || optText.includes(term) || 
+                            optValue === term || optValue.includes(term)) {
+                            selectedIndex = i;
+                            break;
+                        }
+                    }
+                    if (selectedIndex >= 0) break;
+                }
+                
+                // Normalizar e tentar sem acento (NFD → strip combining marks)
+                if (selectedIndex < 0) {
+                    for (let i = 0; i < options.length; i++) {
+                        const normalized = options[i].text.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+                        if (normalized.includes('sao paulo') || normalized === 'sp') {
+                            selectedIndex = i;
+                            break;
+                        }
+                    }
+                }
+                
+                if (selectedIndex < 0) {
+                    // Listar opcoes para debug
+                    const allOpts = Array.from(options).map(o => `${o.value}="${o.text}"`).join(', ');
+                    return { found: true, selected: false, reason: 'SAO PAULO nao encontrado nas opcoes', options: allOpts };
+                }
+                
+                // Selecionar a opcao
+                targetSelect.selectedIndex = selectedIndex;
+                targetSelect.value = options[selectedIndex].value;
+                
+                // Disparar eventos Angular/Bootstrap
+                targetSelect.dispatchEvent(new Event('focus', { bubbles: true }));
+                targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                targetSelect.dispatchEvent(new Event('input', { bubbles: true }));
+                targetSelect.dispatchEvent(new Event('blur', { bubbles: true }));
+                
+                // Se Angular, forcar update
+                if (targetSelect.getAttribute('ng-model') || targetSelect.getAttribute('[(ngModel)]') || 
+                    targetSelect.getAttribute('formControlName')) {
+                    targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                    targetSelect.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                
+                return { 
+                    found: true, 
+                    selected: true, 
+                    value: options[selectedIndex].value,
+                    text: options[selectedIndex].text,
+                    id: targetSelect.id || '',
+                    name: targetSelect.name || ''
+                };
+            }
+            """)
+            
+            if not result or not result.get("found"):
+                logger.warning(f"    SELECT UF do Beneficio nao encontrado: {result}")
+                return False
+            
+            if result.get("selected"):
+                logger.info(f"    UF do Beneficio = '{result.get('text')}' (valor={result.get('value')}) — SELECIONADO!")
+                
+                # Clicar fora para Angular validar
+                await asyncio.sleep(0.5)
+                try:
+                    await self.page.keyboard.press("Tab")
+                    await asyncio.sleep(0.5)
+                except Exception:
+                    pass
+                try:
+                    await self.page.click("body", position={"x": 400, "y": 100})
+                except Exception:
+                    pass
+                await asyncio.sleep(1)
+                
+                if self.learning:
+                    self.learning.learn_strategy("uf_beneficio_fill", True, "sao_paulo")
+                return True
+            else:
+                logger.warning(f"    NAO conseguiu selecionar SAO PAULO: {result.get('reason')}")
+                if result.get("options"):
+                    logger.info(f"    Opcoes disponiveis: {result.get('options')[:500]}")
+                if self.learning:
+                    self.learning.learn_error(
+                        "uf_beneficio_fill_fail",
+                        f"reason={result.get('reason')}",
+                        "sao_paulo_nao_encontrado",
+                        False
+                    )
+                return False
+                
+        except Exception as e:
+            logger.error(f"    Erro ao preencher UF do Beneficio: {e}")
+            return False
+
     async def _handle_red_fields(self) -> str:
-        """Detecta campos com borda vermelha na tela de identificacao do cliente.
+        """Detecta campos com borda vermelha e tenta resolver automaticamente.
         
-        REGRAS:
-        - Se 'Banco Destino' esta vermelho/vazio → preenche com 318, clica fora, retorna 'banco_destino_filled'
-        - Se QUALQUER OUTRO campo esta vermelho → retorna 'skip_client'
-        - Se nenhum campo vermelho → retorna 'ok'
+        LOGICA v6.7 (REESCRITA COMPLETA):
+        ===================================
+        ANTES (v6.6 — BUGADA):
+        - So detectava INPUTs com borda vermelha
+        - Se Banco Destino tinha valor errado (237), NAO detectava (nao era vermelho)
+        - Ignorava SELECTs (UF do Beneficio)
+        - Tudo que nao era Banco Destino → desistir imediatamente
         
-        DETECCAO: Campos obrigatorios no portal BMG ficam com borda vermelha/laranja
-        quando estao vazios ou invalidos. O CSS usa border-color ou classe de validacao.
+        AGORA (v6.7 — CORRIGIDA):
+        - Detecta INPUTs E SELECTs com borda vermelha
+        - Classifica campos vermelhos em 3 categorias:
+          1. BANCO DESTINO → preenche com 318 (SEMPRE)
+          2. UF DO BENEFICIO → tenta "SAO PAULO", se nao achar → desistir
+          3. OUTROS → desistir (campo nao resolvivel)
+        - NOTA: Banco Destino com valor errado (mas NAO vermelho) eh tratado
+          em _always_ensure_banco_destino_318() que roda ANTES deste metodo
         """
         try:
             # JS: Detectar TODOS os campos com borda vermelha na pagina
+            # INCLUI: inputs E selects (novo em v6.7)
             red_fields_js = """
             () => {
                 const results = [];
-                // Buscar todos inputs e selects visiveis
                 const fields = document.querySelectorAll('input[type="text"], input[type="number"], input:not([type]), select');
                 
                 for (const field of fields) {
-                    // Verificar se campo esta visivel
                     const rect = field.getBoundingClientRect();
                     if (rect.width === 0 || rect.height === 0) continue;
                     
@@ -4339,12 +4773,9 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                     const borderTopColor = style.borderTopColor || '';
                     const borderBottomColor = style.borderBottomColor || '';
                     const outlineColor = style.outlineColor || '';
-                    const bgColor = style.backgroundColor || '';
                     
-                    // Verificar se a borda eh vermelha/laranja (indicador de campo obrigatorio)
                     const allColors = [borderColor, borderTopColor, borderBottomColor, outlineColor].join(' ').toLowerCase();
                     
-                    // Cores vermelhas/laranjas comuns em validacao
                     const isRed = /rgb\\(\\s*2[0-5]\\d\\s*,\\s*[0-6]?\\d\\s*,\\s*[0-6]?\\d\\s*\\)/.test(allColors) ||
                                   /rgb\\(\\s*2[0-5]\\d\\s*,\\s*[0-9]{1,2}\\s*,\\s*[0-9]{1,2}\\s*\\)/.test(allColors) ||
                                   allColors.includes('red') ||
@@ -4356,31 +4787,25 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                                   allColors.includes('#dc3545') ||
                                   allColors.includes('#e84c3d');
                     
-                    // Verificar tambem classes CSS de validacao
                     const classes = field.className || '';
                     const hasErrorClass = /\\b(error|invalid|has-error|is-invalid|ng-invalid|required-error|campo-obrigatorio)\\b/i.test(classes);
                     
-                    // Verificar parent/wrapper tambem
                     const parent = field.parentElement;
                     const parentClasses = parent ? (parent.className || '') : '';
                     const parentHasError = /\\b(has-error|is-invalid|error|required)\\b/i.test(parentClasses);
                     
-                    // Verificar style inline de borda
                     const inlineStyle = field.getAttribute('style') || '';
                     const hasRedInline = /border.*?(red|#f|rgb\\(2[0-5])/i.test(inlineStyle);
                     
                     if (isRed || hasErrorClass || parentHasError || hasRedInline) {
-                        // Identificar o campo pelo label ou atributos
                         let fieldName = '';
                         
-                        // Buscar label associado
                         const id = field.id;
                         if (id) {
                             const label = document.querySelector('label[for="' + id + '"]');
                             if (label) fieldName = label.textContent.trim();
                         }
                         
-                        // Buscar label mais proximo (parent, sibling, anterior)
                         if (!fieldName) {
                             const prevSibling = field.previousElementSibling;
                             if (prevSibling && prevSibling.tagName === 'LABEL') {
@@ -4388,9 +4813,8 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                             }
                         }
                         if (!fieldName) {
-                            // Buscar texto do parent
                             let p = field.parentElement;
-                            for (let i = 0; i < 3 && p; i++) {
+                            for (let i = 0; i < 4 && p; i++) {
                                 const labels = p.querySelectorAll('label, span.control-label, .form-label, strong');
                                 for (const lbl of labels) {
                                     const t = lbl.textContent.trim();
@@ -4404,8 +4828,34 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                             }
                         }
                         
-                        // Fallback: placeholder, name, id
                         if (!fieldName) fieldName = field.placeholder || field.name || field.id || 'unknown';
+                        
+                        // Normalizar nome para classificacao
+                        const fnLower = fieldName.toLowerCase();
+                        const fnNorm = fnLower.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '');
+                        const idLower = (field.id || '').toLowerCase();
+                        const nameLower = (field.name || '').toLowerCase();
+                        
+                        const isBancoDestino = /banco.?destino/i.test(fnLower) || 
+                                              /banco.?destino/i.test(idLower) ||
+                                              /banco.?destino/i.test(nameLower) ||
+                                              /bancodestino/i.test(idLower) ||
+                                              /cdBancoDestino/i.test(idLower) ||
+                                              /bancoDest/i.test(nameLower);
+                        
+                        // NOVO v6.7: Detectar UF do Beneficio (SELECT dropdown)
+                        const isUfBeneficio = (field.tagName === 'SELECT') && (
+                            fnNorm.includes('uf') && (fnNorm.includes('benef') || fnNorm.includes('beneficio')) ||
+                            idLower.includes('uf') && (idLower.includes('benef') || idLower.includes('beneficio')) ||
+                            nameLower.includes('uf') && (nameLower.includes('benef') || nameLower.includes('beneficio')) ||
+                            fnNorm.includes('uf do benef') ||
+                            // Fallback: SELECT vermelho com opcoes de estados
+                            (function() {
+                                if (field.tagName !== 'SELECT') return false;
+                                const opts = Array.from(field.options).map(o => o.text.toLowerCase());
+                                return opts.some(o => o.includes('paulo') || o.includes('janeiro') || o.includes('minas'));
+                            })()
+                        );
                         
                         results.push({
                             fieldName: fieldName.replace(/[:\\*]/g, '').trim(),
@@ -4415,12 +4865,9 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                             name: field.name || '',
                             borderColor: borderColor,
                             classes: classes,
-                            isBancoDestino: /banco.?destino/i.test(fieldName) || 
-                                          /banco.?destino/i.test(field.id || '') ||
-                                          /banco.?destino/i.test(field.name || '') ||
-                                          /bancodestino/i.test(field.id || '') ||
-                                          /cdBancoDestino/i.test(field.id || '') ||
-                                          /bancoDest/i.test(field.name || '')
+                            isBancoDestino: isBancoDestino,
+                            isUfBeneficio: isUfBeneficio,
+                            isSelect: field.tagName === 'SELECT'
                         });
                     }
                 }
@@ -4436,84 +4883,112 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             logger.info(f"  {len(red_fields)} campo(s) vermelho(s) detectado(s):")
             for rf in red_fields:
-                logger.info(f"    - '{rf['fieldName']}' (id={rf['id']}, valor='{rf['value']}', bancoDestino={rf['isBancoDestino']})")
+                tipo = "BANCO_DESTINO" if rf.get("isBancoDestino") else ("UF_BENEFICIO" if rf.get("isUfBeneficio") else "OUTRO")
+                logger.info(f"    - '{rf['fieldName']}' [{tipo}] (tag={rf['tagName']}, id={rf['id']}, valor='{rf['value']}')")
             
-            # Separar: Banco Destino vs outros
+            # ============================================
+            # CLASSIFICAR campos vermelhos em 3 categorias
+            # ============================================
             banco_destino_fields = [f for f in red_fields if f.get("isBancoDestino")]
-            other_red_fields = [f for f in red_fields if not f.get("isBancoDestino")]
+            uf_beneficio_fields = [f for f in red_fields if f.get("isUfBeneficio")]
+            other_red_fields = [f for f in red_fields if not f.get("isBancoDestino") and not f.get("isUfBeneficio")]
             
-            # REGRA ABSOLUTA v6.6: BANCO DESTINO EH SEMPRE 318, SEMPRE!
-            # Se Banco Destino esta vermelho, preencher com 318 PRIMEIRO
-            # INDEPENDENTE de outros campos vermelhos
+            fields_fixed = 0
+            fields_failed = []
+            
+            # ============================================
+            # PASSO 1: Banco Destino → 318 (SEMPRE)
+            # ============================================
             if banco_destino_fields:
-                logger.info("  >>> Banco Destino em vermelho — preenchendo com 318 IMEDIATAMENTE...")
-                filled_first = await self._fill_banco_destino_318()
-                if filled_first:
-                    logger.info("  >>> Banco Destino preenchido com 318!")
-                    await asyncio.sleep(1)
-                    # Verificar novamente — o preenchimento pode ter resolvido validacao
-                    red_fields_after = await self.page.evaluate(red_fields_js)
-                    remaining_others = [f for f in (red_fields_after or []) if not f.get("isBancoDestino")]
-                    if remaining_others:
-                        field_names = [f['fieldName'] for f in remaining_others]
-                        logger.warning(f"  APOS preencher Banco Destino, ainda ha campos vermelhos: {field_names}")
-                        logger.warning("  >>> DECISAO: DESISTIR do cliente (campos obrigatorios faltando)")
-                        if self.learning:
-                            for f in remaining_others:
-                                self.learning.learn_error(
-                                    "red_field_unresolvable",
-                                    f"campo={f['fieldName']}",
-                                    "skip_client",
-                                    True
-                                )
-                        return "skip_client"
-                    else:
-                        # Banco Destino era o unico problema!
-                        logger.info("  >>> TODOS os campos vermelhos resolvidos (Banco Destino=318)!")
-                        if self.learning:
-                            self.learning.learn_popup(
-                                "campo_vermelho_banco_destino",
-                                "fill_318",
-                                True,
-                                "318",
-                                0
-                            )
-                        return "banco_destino_filled"
+                logger.info("  >>> [PASSO 1] Banco Destino em vermelho — preenchendo com 318...")
+                filled = await self._fill_banco_destino_318()
+                if filled:
+                    logger.info("  >>> Banco Destino = 318 — CORRIGIDO!")
+                    fields_fixed += 1
                 else:
                     logger.error("  >>> FALHA ao preencher Banco Destino!")
-                    if self.learning:
-                        self.learning.learn_popup(
-                            "campo_vermelho_banco_destino",
-                            "fill_318",
-                            False,
-                            "318",
-                            0
-                        )
-                    return "skip_client"
+                    fields_failed.append("Banco Destino")
             
-            # REGRA 2: Se tem campo vermelho que NAO eh Banco Destino → desistir
-            if other_red_fields:
-                field_names = [f['fieldName'] for f in other_red_fields]
+            # ============================================
+            # PASSO 2: UF do Beneficio → SAO PAULO
+            # ============================================
+            if uf_beneficio_fields:
+                logger.info("  >>> [PASSO 2] UF do Beneficio em vermelho — tentando SAO PAULO...")
+                uf_filled = await self._fill_uf_beneficio_sao_paulo()
+                if uf_filled:
+                    logger.info("  >>> UF do Beneficio = SAO PAULO — CORRIGIDO!")
+                    fields_fixed += 1
+                else:
+                    logger.warning("  >>> NAO conseguiu preencher UF do Beneficio — marcando como falha")
+                    fields_failed.append("UF do Beneficio")
+            
+            # ============================================
+            # PASSO 3: Aguardar e re-verificar
+            # ============================================
+            if fields_fixed > 0:
+                logger.info(f"  {fields_fixed} campo(s) corrigido(s) — aguardando validacao...")
+                await asyncio.sleep(2)
+                
+                # Re-verificar campos vermelhos
+                red_fields_after = await self.page.evaluate(red_fields_js)
+                remaining = red_fields_after or []
+                
+                # Filtrar: remover os que acabamos de corrigir
+                still_red = []
+                for rf in remaining:
+                    if rf.get("isBancoDestino"):
+                        # Banco Destino ainda vermelho? Pode ser que Angular nao validou ainda
+                        logger.info(f"    Re-check: Banco Destino ainda vermelho (valor='{rf['value']}')")
+                        if rf.get("value") == "318":
+                            logger.info("    Valor eh 318 — aguardando Angular validar (borda pode sumir em breve)")
+                            continue  # Nao contar como falha
+                        still_red.append(rf)
+                    elif rf.get("isUfBeneficio"):
+                        # UF ainda vermelho?
+                        if rf.get("value") and rf.get("value") != "" and "selecione" not in rf.get("value", "").lower():
+                            logger.info(f"    Re-check: UF preenchido com '{rf['value']}' — aguardando validacao")
+                            continue
+                        still_red.append(rf)
+                    else:
+                        still_red.append(rf)
+                
+                if not still_red and not fields_failed:
+                    logger.info("  >>> TODOS os campos vermelhos resolvidos!")
+                    if self.learning:
+                        self.learning.learn_strategy("red_fields_all_fixed", True, f"fixed_{fields_fixed}")
+                    return "banco_destino_filled"
+                
+                if still_red:
+                    field_names = [f['fieldName'] for f in still_red]
+                    logger.warning(f"  Campos vermelhos restantes: {field_names}")
+                    other_red_fields = still_red  # Substituir lista para tratamento abaixo
+            
+            # ============================================
+            # PASSO 4: Campos nao resolviveis → DESISTIR
+            # ============================================
+            unfixable = other_red_fields + [{"fieldName": f} for f in fields_failed]
+            
+            if unfixable:
+                field_names = [f.get('fieldName', f) for f in unfixable]
                 logger.warning(f"  CAMPOS VERMELHOS NAO RESOLVIVEIS: {field_names}")
                 logger.warning("  >>> DECISAO: DESISTIR do cliente (campos obrigatorios faltando)")
                 
-                # v6.6: Learning — memorizar campos vermelhos problemáticos
                 if self.learning:
-                    for f in other_red_fields:
+                    for f in unfixable:
+                        fname = f.get('fieldName', str(f))
                         self.learning.learn_error(
                             "red_field_unresolvable",
-                            f"campo={f['fieldName']}",
+                            f"campo={fname}",
                             "skip_client",
                             True
                         )
                 return "skip_client"
             
-            # Se chegou aqui sem retornar, nenhum campo vermelho relevante
-            return "ok"
+            # Se chegou aqui: tudo foi resolvido
+            return "banco_destino_filled" if fields_fixed > 0 else "ok"
             
         except Exception as e:
             logger.warning(f"  Erro ao verificar campos vermelhos: {e}")
-            # Na duvida, continuar normalmente
             return "ok"
 
     async def _fill_banco_destino_318(self) -> bool:
