@@ -18,6 +18,9 @@
   - R015: Validacao Biometrica → SKIP (PULAR)
   - R016: Erro de Simulacao → RETRY
   - R017: Limite de Atendimento → STOP
+  - R022: Campos Vermelhos - Banco Destino 318 → FILL_FIELD
+  - R023: Protocolo em Atendimento → CONTINUAR + DESISTIR
+  - R024: Cliente Vulneravel + Banco Destino → FECHAR + FILL 318
   
   FILOSOFIA:
   - Se reconhece → executa a regra
@@ -516,7 +519,8 @@ class RuleEngine:
                     "clicar fora, e continuar para Simular. "
                     "Se QUALQUER OUTRO campo esta vermelho → DESISTIR do cliente e ir "
                     "para o proximo. Campos vermelhos indicam dados obrigatorios faltando "
-                    "que nao podem ser preenchidos automaticamente."
+                    "que nao podem ser preenchidos automaticamente. "
+                    "BANCO DESTINO EH SEMPRE 318. NUNCA usar outro valor."
                 ),
                 priority=9,
                 patterns=[
@@ -534,6 +538,74 @@ class RuleEngine:
                     "never_ignore": True,
                     "banco_destino_value": "318",
                     "strategy": "fill_banco_destino_or_skip",
+                    "learned_v6.6": True,
+                },
+            ),
+
+            # R023: Protocolo em Atendimento — clicar CONTINUAR e depois DESISTIR (v6.6)
+            Rule(
+                id="R023",
+                name="Protocolo em Atendimento (v6.6)",
+                description=(
+                    "Popup 'Protocolo em atendimento' aparece na tela de prospeccao "
+                    "(dnabmg.help.com.br/#/proposta/prospeccao). "
+                    "Texto: 'Voce ja possui o protocolo XXXXXXXXXX do tipo Venda em atendimento.' "
+                    "Botao vermelho 'Continuar'. "
+                    "ACAO: Clicar 'Continuar' para fechar o popup, e em seguida executar "
+                    "DESISTIR do protocolo aberto para liberar e prosseguir com novo cliente. "
+                    "O agente NUNCA deve ficar parado nessa tela. Sempre buscar saida."
+                ),
+                priority=10,
+                patterns=[
+                    r"protocolo\s+em\s+atendimento",
+                    r"j[aá]\s+possui\s+o\s+protocolo",
+                    r"protocolo\s+\d+\s+do\s+tipo",
+                    r"do\s+tipo\s+venda\s+em\s+atendimento",
+                    r"voc[eê]\s+j[aá]\s+possui",
+                ],
+                popup_types=["info", "warning", "protocol"],
+                action=RuleAction.CONTINUE,
+                metadata={
+                    "bmg_popup": True,
+                    "auto_handle": True,
+                    "never_ignore": True,
+                    "button_text": "Continuar",
+                    "post_action": "desistir_then_continue",
+                    "strategy": "click_continuar_then_desistir",
+                    "learned_v6.6": True,
+                },
+            ),
+
+            # R024: Atencao Cliente Vulneravel com Banco Destino (v6.6)
+            Rule(
+                id="R024",
+                name="Atencao Cliente Vulneravel + Banco Destino (v6.6)",
+                description=(
+                    "Popup 'Atencao' com texto 'Este e um cliente vulneravel. "
+                    "Ofereca um atendimento diferenciado.' Botao 'Fechar'. "
+                    "APARECE na tela de simulacao/identificacao do cliente com dados "
+                    "ja carregados e Banco Destino em VERMELHO visivel ao fundo. "
+                    "ACAO: 1) Fechar popup clicando 'Fechar' ou clicando fora. "
+                    "2) Identificar e preencher Banco Destino com 318. "
+                    "3) Se nao conseguir preencher, DESISTIR do cliente. "
+                    "NUNCA ficar parado — sempre buscar saida."
+                ),
+                priority=10,
+                patterns=[
+                    r"cliente\s+vulner[aá]vel.*atendimento\s+diferenciado",
+                    r"atendimento\s+diferenciado",
+                    r"este\s+[eé]\s+um\s+cliente\s+vulner",
+                    r"ofere[cç]a\s+um\s+atendimento",
+                ],
+                popup_types=["vulnerable", "warning", "attention"],
+                action=RuleAction.CLICK_FECHAR,
+                metadata={
+                    "bmg_popup": True,
+                    "auto_handle": True,
+                    "never_ignore": True,
+                    "close_button": "Fechar",
+                    "post_action": "check_banco_destino_318",
+                    "strategy": "fechar_then_fill_banco_destino",
                     "learned_v6.6": True,
                 },
             ),

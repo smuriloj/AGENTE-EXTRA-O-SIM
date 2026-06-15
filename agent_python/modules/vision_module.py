@@ -116,9 +116,25 @@ REGRAS:
     o cliente tem multiplos beneficios e BLOQUEIA toda a tela ate selecionar um.
 11. Se tela "Identificacao do Cliente" com campo "Banco Destino" em VERMELHO (borda vermelha/laranja) →
     screen_type = "client_data", notes = "campo_vermelho_banco_destino",
-    suggested_action = "fill_banco_destino_318". O campo deve ser preenchido com "318" (BMG).
+    suggested_action = "fill_banco_destino_318". O campo DEVE ser preenchido com "318" (BMG).
+    BANCO DESTINO EH SEMPRE 318, SEMPRE! NUNCA usar outro valor.
     Se QUALQUER OUTRO campo esta com borda vermelha → notes = "campo_vermelho_outro",
-    suggested_action = "click_desistir" (desistir do cliente).""",
+    suggested_action = "click_desistir" (desistir do cliente).
+12. Se popup "Protocolo em atendimento" com texto "Voce ja possui o protocolo XXXXXXXXXX do tipo Venda em atendimento"
+    e botao vermelho "Continuar" →
+    popup_detected = true, popup_type = "protocol",
+    popup_message = "Protocolo em atendimento - protocolo aberto",
+    suggested_action = "click_continuar", notes = "protocolo_em_atendimento_clicar_continuar_depois_desistir".
+    ACAO: Clicar "Continuar", depois DESISTIR do protocolo aberto para liberar.
+    O agente NUNCA deve ficar parado nessa tela.
+13. Se popup "Atencao" com texto "Este e um cliente vulneravel. Ofereca um atendimento diferenciado."
+    e botao "Fechar" ENQUANTO tela de Identificacao do Cliente esta visivel ao fundo
+    com campo "Banco Destino" em VERMELHO →
+    popup_detected = true, popup_type = "vulnerable",
+    popup_message = "Cliente vulneravel + Banco Destino vermelho",
+    suggested_action = "click_fechar", notes = "vulneravel_fechar_depois_fill_banco_destino_318".
+    ACAO: 1) Clicar "Fechar" no popup. 2) Preencher Banco Destino com 318.
+    3) Se nao conseguir, DESISTIR. NUNCA ficar parado.""",
 
     "extract_products": """Analise esta tela de "Simulacao completa" do portal BMG.
 
@@ -199,8 +215,9 @@ Se nao encontrar, retorne found=false. NAO invente coordenadas.""",
     "detect_popup": """Analise se ha algum POPUP, MODAL ou DIALOG visivel nesta tela.
 
 No portal BMG, popups comuns incluem:
+- "Protocolo em atendimento" (popup com protocolo aberto - botao "Continuar" vermelho. ACAO: clicar Continuar, depois Desistir)
 - "Script de Atendimento" (popup grande com texto de script)
-- "Cliente vulneravel" / "Atencao" (alerta sobre cliente sensivel)
+- "Cliente vulneravel" / "Atencao" (alerta sobre cliente sensivel - pode ter Banco Destino vermelho ao fundo)
 - "Oferta disponivel" (notificacao de oferta)
 - "Finalizar Atendimento" (dialog de confirmacao)
 - "Beneficios" / "Benefícios" (IMPORTANTE: popup com cards de beneficios INSS do cliente.
@@ -216,7 +233,7 @@ Retorne JSON:
     "popup_count": 0,
     "popups": [
         {
-            "type": "script|vulnerable|offer|confirmation|error|warning|info|beneficios|unknown",
+            "type": "script|vulnerable|offer|confirmation|error|warning|info|beneficios|protocol|unknown",
             "title": "titulo do popup",
             "message": "mensagem principal",
             "buttons": ["Fechar", "Confirmar", "Selecionar"],

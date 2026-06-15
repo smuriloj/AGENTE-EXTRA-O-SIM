@@ -14,7 +14,7 @@
   INTELIGENCIA (v6.6):
   ====================
   - GPT-4o Vision para interpretar telas desconhecidas
-  - Motor de regras com 21 regras BMG-especificas
+  - Motor de regras com 24 regras BMG-especificas
   - Anti-deteccao (mouse Bezier, typing humano, fingerprint)
   - Recovery automatico (reload, re-login, session expiry)
   - Logs detalhados + screenshots em cada erro
@@ -24,7 +24,7 @@
   INTEGRACOES:
   ============
   - VisionModule (OpenAI GPT-4o real)
-  - RuleEngine (21 regras)
+  - RuleEngine (24 regras)
   - AntiDetection (mouse, typing, fingerprint)
   - ExcelManager (BALDES.xlsx)
   - LearningEngine (aprendizado persistente em JSON)
@@ -77,7 +77,7 @@ class BMGFlowExecutor:
     - Playwright (async) page object
     - VisionModule (GPT-4o real)
     - ExcelManager (openpyxl)
-    - RuleEngine (20 regras)
+    - RuleEngine (24 regras)
     - AntiDetection (mouse, typing, fingerprint)
     """
 
@@ -2573,6 +2573,31 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                     "Popup de beneficios fechado. Analisar tela do cliente novamente."
                 )
             
+            # (v6.6) CHECK: Popup "Protocolo em atendimento" — clicar Continuar + Desistir
+            protocolo_handled = await self._handle_protocolo_em_atendimento()
+            if protocolo_handled:
+                logger.info("  [PROTOCOLO] Protocolo em atendimento tratado — re-analisando tela...")
+                await asyncio.sleep(2)
+                # Verificar se voltamos para a tela de baldes ou outro estado
+                # Se sim, sinalizar para re-processamento do proximo cliente
+                page_text_check = await self._get_page_text()
+                page_lower_check = page_text_check.lower()
+                
+                if any(x in page_lower_check for x in [
+                    "escolha uma base", "base de clientes",
+                    "crédito na conta", "credito na conta",
+                ]):
+                    logger.info("  [PROTOCOLO] Voltou para tela de baldes — sinalizando re-selecao")
+                    result.status = "protocol_cleared"
+                    result.error_message = "Protocolo em atendimento limpo — pronto para proximo cliente"
+                    result.duration_seconds = (datetime.now() - start_time).total_seconds()
+                    return result
+                
+                # Se nao voltou para baldes, re-analisar a tela atual
+                analysis = await self._vision_analyze_and_act(
+                    "Protocolo em atendimento tratado. Analisar tela atual."
+                )
+
             # 4.1.1 Se Vision detectou popup, fechar
             if analysis.get("has_popup"):
                 popup_btn = analysis.get("popup_action", "OK")
@@ -2796,10 +2821,19 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 result.duration_seconds = (datetime.now() - start_time).total_seconds()
                 return result
             
+            # v6.6: ANTI-TRAVAMENTO — NUNCA ficar parado, sempre buscar saida
             try:
-                await self._smart_desistir()
-            except Exception:
-                await self._recovery_reload()
+                logger.info("  [v6.6] Tentando DESISTIR apos erro...")
+                desistiu = await self._smart_desistir()
+                if not desistiu:
+                    logger.warning("  [v6.6] DESISTIR falhou — ativando ESCAPE DE EMERGENCIA!")
+                    await self._emergency_escape(context=f"erro_processamento: {str(e)[:100]}")
+            except Exception as escape_err:
+                logger.error(f"  [v6.6] ESCAPE tambem falhou: {escape_err}")
+                try:
+                    await self._recovery_reload()
+                except Exception:
+                    pass
             
             result.duration_seconds = (datetime.now() - start_time).total_seconds()
             return result
@@ -2918,8 +2952,13 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 () => {
                     // Mapear popups conhecidos → qual botao clicar
                     const knownPopups = [
+                        { text: 'protocolo em atendimento', btn: ['Continuar', 'OK', 'Fechar'] },
+                        { text: 'já possui o protocolo', btn: ['Continuar', 'OK', 'Fechar'] },
+                        { text: 'ja possui o protocolo', btn: ['Continuar', 'OK', 'Fechar'] },
+                        { text: 'do tipo venda em atendimento', btn: ['Continuar', 'OK', 'Fechar'] },
                         { text: 'cliente vulnerável', btn: 'Fechar' },
                         { text: 'cliente vulneravel', btn: 'Fechar' },
+                        { text: 'atendimento diferenciado', btn: 'Fechar' },
                         { text: 'prova de vida', btn: 'OK' },
                         { text: 'script de atendimento', btn: 'Fechar' },
                         { text: 'finalizar atendimento', btn: 'Confirmar' },
@@ -2930,7 +2969,6 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                         { text: 'beneficio bloqueado', btn: ['OK', 'Fechar'] },
                         { text: 'operação não permitida', btn: ['OK', 'Fechar'] },
                         { text: 'operacao nao permitida', btn: ['OK', 'Fechar'] },
-                        { text: 'atendimento diferenciado', btn: 'Fechar' },
                     ];
                     
                     let closed = 0;
@@ -3440,9 +3478,12 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             page_text = await self._get_page_text()
             page_lower = page_text.lower()
             popup_texts = [
+                "protocolo em atendimento",              # v6.6: Popup protocolo em andamento
+                "já possui o protocolo", "ja possui o protocolo",  # v6.6: Variante protocolo
                 "atenção", "atencao",                   # Popup generico de atencao
                 "prova de vida",                         # Popup biometria/prova de vida
                 "cliente vulnerável", "cliente vulneravel",
+                "atendimento diferenciado",              # v6.6: Cliente vulneravel variante
                 "sr.(a) precisa", "sr(a) precisa",
                 "script de atendimento",
                 "finalizar atendimento",
@@ -3453,10 +3494,11 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             ]
             for text in popup_texts:
                 if text in page_lower:
-                    # Confirmar que ha um botao de acao visivel (OK, Fechar, Confirmar)
+                    # Confirmar que ha um botao de acao visivel (OK, Fechar, Confirmar, Continuar)
                     action_btns = [
                         "button:has-text('OK')", "button:has-text('Ok')",
                         "button:has-text('Fechar')", "button:has-text('Confirmar')",
+                        "button:has-text('Continuar')",
                         ".swal2-confirm", ".bootbox-accept",
                     ]
                     for btn_sel in action_btns:
@@ -3518,6 +3560,12 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             "button:has-text('Fechar')",
             ".modal button:has-text('Fechar')",
             ".modal-footer button:has-text('Fechar')",
+            # === Continuar buttons (v6.6: Protocolo em atendimento) ===
+            ".modal.show button:has-text('Continuar')",
+            "[role='dialog'] button:has-text('Continuar')",
+            "button:has-text('Continuar')",
+            ".modal button:has-text('Continuar')",
+            ".modal-footer button:has-text('Continuar')",
             # === Confirmar buttons ===
             ".modal.show button:has-text('Confirmar')",
             "[role='dialog'] button:has-text('Confirmar')",
@@ -4020,6 +4068,248 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
     # (v6.6) CAMPOS VERMELHOS — Deteccao e tratamento automatico
     # =========================================================================
     
+    async def _handle_protocolo_em_atendimento(self) -> bool:
+        """(v6.6) Detecta e trata popup 'Protocolo em atendimento'.
+        
+        QUANDO APARECE:
+        - Na tela de prospeccao (dnabmg.help.com.br/#/proposta/prospeccao)
+        - Quando ja existe um protocolo de Venda aberto para este operador
+        - Texto: 'Voce ja possui o protocolo XXXXXXXXXX do tipo Venda em atendimento.'
+        - Botao vermelho 'Continuar'
+        
+        ESTRATEGIA:
+        1. Detectar popup pelo texto
+        2. Clicar 'Continuar' para fechar o popup
+        3. Aguardar tela carregar (vai para tela de identificacao do cliente)
+        4. DESISTIR do protocolo aberto para liberar e prosseguir
+        5. Fechar popup de confirmacao de desistencia
+        
+        REGRA ABSOLUTA: NUNCA ficar parado. Sempre buscar saida.
+        """
+        try:
+            # Verificar se popup "Protocolo em atendimento" esta visivel
+            protocolo_detected = await self.page.evaluate("""
+                () => {
+                    const bodyText = (document.body.innerText || '').toLowerCase();
+                    const hasProtocolo = bodyText.includes('protocolo em atendimento') ||
+                                         bodyText.includes('já possui o protocolo') ||
+                                         bodyText.includes('ja possui o protocolo') ||
+                                         bodyText.includes('do tipo venda em atendimento');
+                    
+                    if (!hasProtocolo) return { found: false };
+                    
+                    // Buscar botao "Continuar"
+                    const buttons = document.querySelectorAll('button, a.btn, input[type="button"]');
+                    for (const btn of buttons) {
+                        const text = (btn.textContent || btn.value || '').trim().toLowerCase();
+                        if (text === 'continuar' || text.includes('continuar')) {
+                            const rect = btn.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                return { found: true, hasContinuar: true };
+                            }
+                        }
+                    }
+                    return { found: true, hasContinuar: false };
+                }
+            """)
+            
+            if not protocolo_detected or not protocolo_detected.get("found"):
+                return False
+            
+            logger.info("  [v6.6] >>> POPUP 'Protocolo em atendimento' DETECTADO!")
+            
+            # PASSO 1: Clicar "Continuar"
+            clicked = False
+            if protocolo_detected.get("hasContinuar"):
+                # Tentar clicar via Playwright
+                for sel in [
+                    "button:has-text('Continuar')",
+                    ".modal button:has-text('Continuar')",
+                    ".modal-footer button:has-text('Continuar')",
+                    "button.btn-warning:has-text('Continuar')",
+                    "button.btn-danger:has-text('Continuar')",
+                    "button.btn-primary:has-text('Continuar')",
+                ]:
+                    try:
+                        btn = await self.page.query_selector(sel)
+                        if btn and await btn.is_visible():
+                            await btn.click()
+                            clicked = True
+                            logger.info(f"  >>> 'Continuar' clicado via: {sel}")
+                            break
+                    except Exception:
+                        continue
+                
+                # Fallback: JS click
+                if not clicked:
+                    clicked = await self.page.evaluate("""
+                        () => {
+                            const buttons = document.querySelectorAll('button, a.btn');
+                            for (const btn of buttons) {
+                                const text = (btn.textContent || '').trim().toLowerCase();
+                                if (text === 'continuar' || text.includes('continuar')) {
+                                    const rect = btn.getBoundingClientRect();
+                                    if (rect.width > 0 && rect.height > 0) {
+                                        btn.click();
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        }
+                    """)
+                    if clicked:
+                        logger.info("  >>> 'Continuar' clicado via JS")
+            
+            if not clicked:
+                logger.warning("  Botao 'Continuar' nao encontrado — tentando fechar de outra forma")
+                await self._close_all_popups()
+                await asyncio.sleep(1)
+            
+            # Aguardar popup fechar e tela carregar
+            await asyncio.sleep(3)
+            
+            # PASSO 2: Agora estamos na tela do protocolo aberto
+            # Precisamos DESISTIR para liberar e voltar ao fluxo normal
+            logger.info("  >>> Protocolo aberto detectado — executando DESISTIR para liberar...")
+            
+            # Fechar quaisquer popups que apareçam (cliente vulneravel, etc)
+            await self._close_bmg_known_popups()
+            await asyncio.sleep(1)
+            await self._close_all_popups()
+            await asyncio.sleep(1)
+            
+            # DESISTIR do protocolo aberto
+            desistiu = await self._smart_desistir()
+            
+            if desistiu:
+                logger.info("  >>> Protocolo aberto DESISTIDO com sucesso!")
+                await asyncio.sleep(2)
+                # Fechar quaisquer popups pos-desistencia
+                await self._close_bmg_known_popups()
+                await self._close_all_popups()
+            else:
+                logger.warning("  >>> Desistir falhou — tentando alternativas...")
+                # Tentar click_desistir direto
+                desistiu2 = await self._click_desistir()
+                if desistiu2:
+                    logger.info("  >>> Desistir via _click_desistir OK!")
+                    await asyncio.sleep(2)
+                else:
+                    # Ultima tentativa: navegar para prospeccao diretamente
+                    logger.warning("  >>> Desistir falhou 2x — navegando para prospeccao diretamente")
+                    try:
+                        await self.page.goto(
+                            "https://dnabmg.help.com.br/#/proposta/prospeccao",
+                            wait_until="domcontentloaded", timeout=15000
+                        )
+                        await asyncio.sleep(3)
+                    except Exception as nav_e:
+                        logger.error(f"  Navegacao para prospeccao falhou: {nav_e}")
+            
+            # v6.6: Learning
+            if self.learning:
+                self.learning.learn_popup(
+                    "protocolo_em_atendimento",
+                    "click_continuar_then_desistir",
+                    desistiu,
+                    "Continuar",
+                    0
+                )
+                self.learning.learn_strategy("protocolo_em_atendimento", desistiu, "v6.6")
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"  Erro ao tratar Protocolo em atendimento: {e}")
+            # NUNCA travar — tentar navegar para prospeccao como ultimo recurso
+            try:
+                await self.page.goto(
+                    "https://dnabmg.help.com.br/#/proposta/prospeccao",
+                    wait_until="domcontentloaded", timeout=10000
+                )
+            except Exception:
+                pass
+            return False
+
+    async def _emergency_escape(self, context: str = "") -> bool:
+        """(v6.6) ANTI-TRAVAMENTO: Escape de emergencia quando o agente fica preso.
+        
+        FILOSOFIA: O agente NUNCA fica parado. Se esta preso, tenta TUDO para sair:
+        1. Fechar todos os popups (JS direto + seletores)
+        2. Clicar Continuar/Fechar/OK em qualquer coisa visivel
+        3. DESISTIR do cliente atual
+        4. Se Desistir falha, navegar para prospeccao diretamente
+        5. Se tudo falha, recarregar a pagina
+        
+        REGRA ABSOLUTA: Buscar saida a qualquer custo, nem que seja 
+        desistir e tentar novo cliente.
+        """
+        logger.warning(f"  [v6.6] === ESCAPE DE EMERGENCIA === (contexto: {context})")
+        
+        try:
+            # PASSO 1: Fechar todos os popups agressivamente
+            await self._close_bmg_known_popups()
+            await asyncio.sleep(0.5)
+            await self._close_all_popups()
+            await asyncio.sleep(0.5)
+            
+            # PASSO 2: Tentar clicar em qualquer botao de acao visivel
+            escape_buttons = [
+                "Continuar", "Fechar", "OK", "Ok", "Confirmar",
+                "Pular", "Cancelar", "Sim", "Entendi",
+            ]
+            for btn_text in escape_buttons:
+                try:
+                    btn = await self.page.query_selector(f"button:has-text('{btn_text}')")
+                    if btn and await btn.is_visible():
+                        await btn.click()
+                        logger.info(f"  [ESCAPE] Clicou '{btn_text}'")
+                        await asyncio.sleep(1)
+                        break
+                except Exception:
+                    continue
+            
+            # PASSO 3: Tentar DESISTIR
+            await asyncio.sleep(1)
+            desistiu = await self._smart_desistir()
+            if desistiu:
+                logger.info("  [ESCAPE] DESISTIR executado com sucesso!")
+                return True
+            
+            # PASSO 4: DESISTIR falhou — navegar para prospeccao diretamente
+            logger.warning("  [ESCAPE] DESISTIR falhou — navegando para prospeccao...")
+            try:
+                await self.page.goto(
+                    "https://dnabmg.help.com.br/#/proposta/prospeccao",
+                    wait_until="domcontentloaded", timeout=15000
+                )
+                await asyncio.sleep(3)
+                # Fechar popups na nova pagina
+                await self._close_bmg_known_popups()
+                await self._close_all_popups()
+                logger.info("  [ESCAPE] Navegou para prospeccao com sucesso!")
+                return True
+            except Exception as e:
+                logger.error(f"  [ESCAPE] Navegacao direta falhou: {e}")
+            
+            # PASSO 5: Ultimo recurso — recarregar
+            logger.warning("  [ESCAPE] ULTIMO RECURSO — recarregando pagina...")
+            try:
+                await self.page.reload(wait_until="domcontentloaded", timeout=15000)
+                await asyncio.sleep(5)
+                await self._close_bmg_known_popups()
+                await self._close_all_popups()
+                return True
+            except Exception as e:
+                logger.error(f"  [ESCAPE] Reload falhou: {e}")
+            
+            return False
+            
+        except Exception as e:
+            logger.error(f"  [ESCAPE] Erro critico: {e}")
+            return False
+
     async def _handle_red_fields(self) -> str:
         """Detecta campos com borda vermelha na tela de identificacao do cliente.
         
@@ -4152,7 +4442,56 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             banco_destino_fields = [f for f in red_fields if f.get("isBancoDestino")]
             other_red_fields = [f for f in red_fields if not f.get("isBancoDestino")]
             
-            # REGRA 1: Se tem campo vermelho que NAO eh Banco Destino → desistir
+            # REGRA ABSOLUTA v6.6: BANCO DESTINO EH SEMPRE 318, SEMPRE!
+            # Se Banco Destino esta vermelho, preencher com 318 PRIMEIRO
+            # INDEPENDENTE de outros campos vermelhos
+            if banco_destino_fields:
+                logger.info("  >>> Banco Destino em vermelho — preenchendo com 318 IMEDIATAMENTE...")
+                filled_first = await self._fill_banco_destino_318()
+                if filled_first:
+                    logger.info("  >>> Banco Destino preenchido com 318!")
+                    await asyncio.sleep(1)
+                    # Verificar novamente — o preenchimento pode ter resolvido validacao
+                    red_fields_after = await self.page.evaluate(red_fields_js)
+                    remaining_others = [f for f in (red_fields_after or []) if not f.get("isBancoDestino")]
+                    if remaining_others:
+                        field_names = [f['fieldName'] for f in remaining_others]
+                        logger.warning(f"  APOS preencher Banco Destino, ainda ha campos vermelhos: {field_names}")
+                        logger.warning("  >>> DECISAO: DESISTIR do cliente (campos obrigatorios faltando)")
+                        if self.learning:
+                            for f in remaining_others:
+                                self.learning.learn_error(
+                                    "red_field_unresolvable",
+                                    f"campo={f['fieldName']}",
+                                    "skip_client",
+                                    True
+                                )
+                        return "skip_client"
+                    else:
+                        # Banco Destino era o unico problema!
+                        logger.info("  >>> TODOS os campos vermelhos resolvidos (Banco Destino=318)!")
+                        if self.learning:
+                            self.learning.learn_popup(
+                                "campo_vermelho_banco_destino",
+                                "fill_318",
+                                True,
+                                "318",
+                                0
+                            )
+                        return "banco_destino_filled"
+                else:
+                    logger.error("  >>> FALHA ao preencher Banco Destino!")
+                    if self.learning:
+                        self.learning.learn_popup(
+                            "campo_vermelho_banco_destino",
+                            "fill_318",
+                            False,
+                            "318",
+                            0
+                        )
+                    return "skip_client"
+            
+            # REGRA 2: Se tem campo vermelho que NAO eh Banco Destino → desistir
             if other_red_fields:
                 field_names = [f['fieldName'] for f in other_red_fields]
                 logger.warning(f"  CAMPOS VERMELHOS NAO RESOLVIVEIS: {field_names}")
@@ -4169,36 +4508,7 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                         )
                 return "skip_client"
             
-            # REGRA 2: Se APENAS Banco Destino esta vermelho → preencher com 318
-            if banco_destino_fields:
-                logger.info("  >>> Banco Destino em vermelho — preenchendo com 318...")
-                
-                filled = await self._fill_banco_destino_318()
-                
-                if filled:
-                    logger.info("  >>> Banco Destino preenchido com 318 com sucesso!")
-                    # v6.6: Learning
-                    if self.learning:
-                        self.learning.learn_popup(
-                            "campo_vermelho_banco_destino",
-                            "fill_318",
-                            True,
-                            "318",
-                            0
-                        )
-                    return "banco_destino_filled"
-                else:
-                    logger.error("  >>> FALHA ao preencher Banco Destino!")
-                    if self.learning:
-                        self.learning.learn_popup(
-                            "campo_vermelho_banco_destino",
-                            "fill_318",
-                            False,
-                            "318",
-                            0
-                        )
-                    return "skip_client"
-            
+            # Se chegou aqui sem retornar, nenhum campo vermelho relevante
             return "ok"
             
         except Exception as e:
