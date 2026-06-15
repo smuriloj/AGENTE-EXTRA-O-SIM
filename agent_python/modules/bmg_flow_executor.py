@@ -4519,140 +4519,319 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
     async def _fill_banco_destino_318(self) -> bool:
         """Preenche o campo 'Banco Destino' com 318 e clica fora para confirmar.
         
-        O campo Banco Destino no portal BMG aceita codigo do banco.
-        318 = Banco BMG S.A.
+        ESTRUTURA REAL DO CAMPO NO PORTAL BMG:
+        - E um input-group Bootstrap (input de texto + botao lupa de busca)
+        - Identico ao campo "Banco Origem" (ex: "341" + lupa)
+        - Label "Banco Destino:" fica ACIMA em cor vermelha/laranja quando obrigatorio
+        - O input esta dentro de um .input-group ou col-md/col-sm
+        - Ao lado direito tem campo "Nome:" (desabilitado, mostra nome do banco)
+        - O campo aceita codigo numerico do banco (318 = BMG S.A.)
         
-        Apos preencher, clica fora (body) para acionar validacao do Angular.
+        REGRA ABSOLUTA: BANCO DESTINO EH SEMPRE 318, SEMPRE!
+        
+        APOS PREENCHER: Clicar fora (Tab ou click body) para Angular validar,
+        depois o campo "Nome:" ao lado auto-preenche com "BMG S.A." e
+        o botao SIMULAR fica habilitado.
         """
         try:
-            # Estrategia 1: Buscar por ID/name especifico do campo Banco Destino
-            banco_destino_selectors = [
-                "input[id*='bancoDestino' i]",
-                "input[id*='bancoDest' i]",
-                "input[id*='cdBancoDestino' i]",
-                "input[name*='bancoDestino' i]",
-                "input[name*='bancoDest' i]",
-                "input[name*='banco_destino' i]",
-            ]
+            logger.info("    [v6.6] Preenchendo Banco Destino com 318...")
             
-            filled = False
-            for sel in banco_destino_selectors:
-                try:
-                    element = await self.page.query_selector(sel)
-                    if element and await element.is_visible():
-                        # Limpar e preencher
-                        await element.click()
-                        await asyncio.sleep(0.3)
-                        await element.fill("")  # Limpar
-                        await asyncio.sleep(0.2)
-                        await element.type("318", delay=100)  # Digitar humanamente
-                        await asyncio.sleep(0.5)
-                        filled = True
-                        logger.info(f"    Preenchido via selector: {sel}")
-                        break
-                except Exception:
-                    continue
-            
-            # Estrategia 2: JS — buscar campo com label "Banco Destino"
-            if not filled:
-                logger.info("    Tentando JS para encontrar campo Banco Destino...")
-                filled = await self.page.evaluate("""
-                () => {
-                    // Buscar por labels que contenham "Banco Destino"
-                    const labels = document.querySelectorAll('label, span, strong, div');
-                    for (const lbl of labels) {
-                        const text = lbl.textContent.trim().toLowerCase();
-                        if (text.includes('banco destino') || text.includes('banco dest')) {
-                            // Buscar input proximo (sibling, child, next element)
-                            let input = lbl.parentElement ? lbl.parentElement.querySelector('input') : null;
-                            if (!input) input = lbl.nextElementSibling;
-                            if (!input || input.tagName !== 'INPUT') {
-                                // Buscar no proximo container
-                                const parent = lbl.closest('.form-group, .col-md-2, .col-md-3, .col-sm-2, [class*=col]');
-                                if (parent) input = parent.querySelector('input');
-                            }
-                            if (input && input.tagName === 'INPUT') {
-                                input.focus();
-                                input.value = '';
-                                // Simular evento de input para Angular detectar
-                                input.dispatchEvent(new Event('focus', {bubbles: true}));
-                                input.value = '318';
-                                input.dispatchEvent(new Event('input', {bubbles: true}));
-                                input.dispatchEvent(new Event('change', {bubbles: true}));
-                                input.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));
-                                return true;
+            # ============================================================
+            # ESTRATEGIA 1: JS AGRESSIVO — buscar label "Banco Destino"
+            # e encontrar o input no mesmo container (input-group Bootstrap)
+            # ESTA EH A ESTRATEGIA PRINCIPAL — funciona com a estrutura real
+            # ============================================================
+            filled = await self.page.evaluate("""
+            () => {
+                // FASE 1: Buscar TODOS os elementos de texto na pagina
+                const allElements = document.querySelectorAll('label, span, strong, div, p, td, th, legend');
+                let targetInput = null;
+                
+                for (const el of allElements) {
+                    // Pegar APENAS texto direto do elemento (nao de filhos)
+                    const directText = Array.from(el.childNodes)
+                        .filter(n => n.nodeType === Node.TEXT_NODE)
+                        .map(n => n.textContent.trim())
+                        .join(' ')
+                        .toLowerCase();
+                    
+                    const fullText = (el.textContent || '').trim().toLowerCase();
+                    
+                    // Verificar se este elemento contem "banco destino"
+                    const isBancoDestino = directText.includes('banco destino') || 
+                                           directText.includes('banco dest') ||
+                                           (fullText.includes('banco destino') && fullText.length < 50);
+                    
+                    // IMPORTANTE: Nao confundir com "Banco Origem"
+                    const isBancoOrigem = directText.includes('banco origem') || 
+                                          directText.includes('banco orig');
+                    
+                    if (!isBancoDestino || isBancoOrigem) continue;
+                    
+                    // Encontrou label "Banco Destino" — agora buscar o input
+                    // BUSCA CASCATA: container pai → irmao → proximo col
+                    
+                    // Tentativa A: Input dentro do mesmo form-group/col
+                    let container = el.closest('.form-group, .col-md-1, .col-md-2, .col-md-3, .col-md-4, .col-sm-1, .col-sm-2, .col-sm-3, .col-sm-4, .col-lg-2, .col-lg-3, [class*="col-"]');
+                    if (container) {
+                        // Buscar input dentro do container (pode estar em input-group)
+                        const inputs = container.querySelectorAll('input[type="text"], input[type="number"], input[type="search"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+                        for (const inp of inputs) {
+                            const rect = inp.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0 && !inp.disabled && !inp.readOnly) {
+                                targetInput = inp;
+                                break;
                             }
                         }
                     }
                     
-                    // Fallback: buscar inputs com borda vermelha perto de "Banco Destino"
+                    // Tentativa B: Input como irmao do label
+                    if (!targetInput) {
+                        let next = el.nextElementSibling;
+                        for (let i = 0; i < 5 && next; i++) {
+                            if (next.tagName === 'INPUT' && !next.disabled) {
+                                targetInput = next;
+                                break;
+                            }
+                            // Pode ser um div/span wrapper (input-group)
+                            const innerInput = next.querySelector('input:not([disabled]):not([type="hidden"])');
+                            if (innerInput) {
+                                const rect = innerInput.getBoundingClientRect();
+                                if (rect.width > 0 && rect.height > 0) {
+                                    targetInput = innerInput;
+                                    break;
+                                }
+                            }
+                            next = next.nextElementSibling;
+                        }
+                    }
+                    
+                    // Tentativa C: Subir um nivel e buscar input-group
+                    if (!targetInput && el.parentElement) {
+                        const parent = el.parentElement;
+                        const inputGroup = parent.querySelector('.input-group input, .input-group-addon + input, input.form-control');
+                        if (inputGroup && !inputGroup.disabled && !inputGroup.readOnly) {
+                            targetInput = inputGroup;
+                        }
+                    }
+                    
+                    if (targetInput) break;
+                }
+                
+                // FASE 2: Fallback — buscar input com borda vermelha proximo a "Banco Destino"
+                if (!targetInput) {
                     const allInputs = document.querySelectorAll('input');
                     for (const inp of allInputs) {
+                        if (inp.disabled || inp.readOnly) continue;
+                        const rect = inp.getBoundingClientRect();
+                        if (rect.width === 0 || rect.height === 0) continue;
+                        
                         const style = window.getComputedStyle(inp);
-                        const bc = (style.borderColor || '').toLowerCase();
-                        const isRed = bc.includes('255, 0') || bc.includes('220, 53') || bc.includes('red');
+                        const bc = [style.borderColor, style.borderTopColor, style.borderBottomColor, 
+                                    style.borderLeftColor, style.borderRightColor, style.outlineColor].join(' ').toLowerCase();
+                        const isRed = bc.includes('255, 0') || bc.includes('220, 53') || bc.includes('red') ||
+                                      bc.includes('232, 76') || bc.includes('#dc3545') || bc.includes('#ff0000');
+                        
                         if (isRed) {
-                            // Verificar se o parent/wrapper contem texto "Banco Destino"
+                            // Subir na arvore DOM e verificar se ha texto "Banco Destino"
                             let p = inp.parentElement;
-                            for (let i = 0; i < 4 && p; i++) {
-                                if (/banco.?destino/i.test(p.textContent || '')) {
-                                    inp.focus();
-                                    inp.value = '318';
-                                    inp.dispatchEvent(new Event('input', {bubbles: true}));
-                                    inp.dispatchEvent(new Event('change', {bubbles: true}));
-                                    return true;
+                            for (let i = 0; i < 6 && p; i++) {
+                                const txt = (p.textContent || '').toLowerCase();
+                                if (txt.includes('banco destino') && !txt.includes('banco origem')) {
+                                    targetInput = inp;
+                                    break;
                                 }
                                 p = p.parentElement;
                             }
                         }
+                        if (targetInput) break;
                     }
-                    return false;
                 }
-                """)
-                if filled:
-                    logger.info("    Preenchido via JS (label search)")
+                
+                // FASE 3: Ultimo fallback — buscar pelo Banco Origem (341) e achar o proximo
+                // "Banco Destino" esta sempre DEPOIS de "Banco Origem" no layout
+                if (!targetInput) {
+                    const allInputs = Array.from(document.querySelectorAll('input'));
+                    let bancoOrigemIndex = -1;
+                    for (let i = 0; i < allInputs.length; i++) {
+                        if (allInputs[i].value === '341' || allInputs[i].value === '033' || 
+                            allInputs[i].value === '104' || allInputs[i].value === '001') {
+                            // Verificar se eh Banco Origem
+                            let p = allInputs[i].parentElement;
+                            for (let j = 0; j < 4 && p; j++) {
+                                if (/banco.?origem/i.test(p.textContent || '')) {
+                                    bancoOrigemIndex = i;
+                                    break;
+                                }
+                                p = p.parentElement;
+                            }
+                        }
+                        if (bancoOrigemIndex >= 0) break;
+                    }
+                    if (bancoOrigemIndex >= 0) {
+                        // Procurar proximo input editavel APOS Banco Origem
+                        for (let i = bancoOrigemIndex + 1; i < allInputs.length; i++) {
+                            const inp = allInputs[i];
+                            if (inp.disabled || inp.readOnly) continue;
+                            const rect = inp.getBoundingClientRect();
+                            if (rect.width === 0 || rect.height === 0) continue;
+                            // Verificar se nao eh o campo "Nome" (readonly/disabled normalmente)
+                            const pText = (inp.parentElement?.textContent || '').toLowerCase();
+                            if (pText.includes('banco destino') || !pText.includes('nome')) {
+                                targetInput = inp;
+                                break;
+                            }
+                        }
+                    }
+                }
+                
+                if (!targetInput) return { found: false };
+                
+                // PREENCHER O CAMPO COM 318
+                // Limpar primeiro
+                targetInput.focus();
+                targetInput.value = '';
+                targetInput.dispatchEvent(new Event('focus', { bubbles: true }));
+                targetInput.dispatchEvent(new Event('input', { bubbles: true }));
+                
+                // Preencher com 318
+                targetInput.value = '318';
+                
+                // Disparar TODOS os eventos Angular/Bootstrap para validacao
+                targetInput.dispatchEvent(new Event('input', { bubbles: true }));
+                targetInput.dispatchEvent(new Event('change', { bubbles: true }));
+                targetInput.dispatchEvent(new KeyboardEvent('keydown', { key: '8', bubbles: true }));
+                targetInput.dispatchEvent(new KeyboardEvent('keyup', { key: '8', bubbles: true }));
+                targetInput.dispatchEvent(new KeyboardEvent('keypress', { key: '8', bubbles: true }));
+                
+                // Se Angular usa ngModel, forcar update
+                if (targetInput.__zone_symbol__inputfalse || targetInput.getAttribute('ng-model') || 
+                    targetInput.getAttribute('[(ngModel)]') || targetInput.getAttribute('formControlName')) {
+                    targetInput.dispatchEvent(new Event('input', { bubbles: true }));
+                    targetInput.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                
+                return { 
+                    found: true, 
+                    id: targetInput.id || '', 
+                    name: targetInput.name || '',
+                    value: targetInput.value,
+                    tagName: targetInput.tagName
+                };
+            }
+            """)
             
-            if not filled:
-                logger.error("    NAO encontrou campo Banco Destino!")
-                return False
+            if filled and filled.get("found"):
+                logger.info(f"    Preenchido via JS: id='{filled.get('id')}' name='{filled.get('name')}' value='{filled.get('value')}'")
+            else:
+                # ============================================================
+                # ESTRATEGIA 2: Playwright selectors diretos (fallback)
+                # ============================================================
+                logger.info("    JS nao encontrou — tentando Playwright selectors...")
+                banco_destino_selectors = [
+                    "input[id*='bancoDestino' i]",
+                    "input[id*='bancoDest' i]",
+                    "input[id*='cdBancoDestino' i]",
+                    "input[name*='bancoDestino' i]",
+                    "input[name*='bancoDest' i]",
+                    "input[name*='banco_destino' i]",
+                    "input[ng-model*='bancoDestino' i]",
+                    "input[ng-model*='bancoDest' i]",
+                    "input[formcontrolname*='bancoDestino' i]",
+                    "input[formcontrolname*='bancoDest' i]",
+                    "input[placeholder*='Banco Dest' i]",
+                    "input[aria-label*='Banco Dest' i]",
+                ]
+                
+                pw_filled = False
+                for sel in banco_destino_selectors:
+                    try:
+                        element = await self.page.query_selector(sel)
+                        if element and await element.is_visible():
+                            await element.click()
+                            await asyncio.sleep(0.3)
+                            await element.fill("")
+                            await asyncio.sleep(0.2)
+                            await element.type("318", delay=80)
+                            await asyncio.sleep(0.5)
+                            pw_filled = True
+                            logger.info(f"    Preenchido via Playwright: {sel}")
+                            break
+                    except Exception:
+                        continue
+                
+                if not pw_filled:
+                    logger.error("    NAO encontrou campo Banco Destino por NENHUMA estrategia!")
+                    return False
             
-            # Clicar FORA do campo para acionar validacao Angular
+            # ============================================================
+            # POS-PREENCHIMENTO: Clicar fora para Angular validar
+            # O portal BMG precisa perder o foco do campo para:
+            # 1) Validar o codigo do banco
+            # 2) Preencher automaticamente o campo "Nome:" ao lado
+            # 3) Remover a borda vermelha
+            # 4) Habilitar o botao SIMULAR
+            # ============================================================
             await asyncio.sleep(0.5)
-            logger.info("    Clicando fora do campo para validar...")
+            logger.info("    Clicando fora do campo para acionar validacao Angular...")
             
-            # Clicar em area neutra (body ou header)
+            # Metodo 1: Tab (mais confiavel para Angular — move foco para proximo campo)
             try:
-                await self.page.click("body", position={"x": 400, "y": 200})
+                await self.page.keyboard.press("Tab")
+                await asyncio.sleep(1)
+            except Exception:
+                pass
+            
+            # Metodo 2: Click em area neutra (header/titulo)
+            try:
+                await self.page.click("body", position={"x": 400, "y": 100})
             except Exception:
                 try:
                     await self.page.evaluate("document.activeElement.blur()")
                 except Exception:
                     pass
             
-            await asyncio.sleep(1)
+            await asyncio.sleep(2)  # Aguardar Angular processar validacao
             
-            # Verificar se o campo ainda esta vermelho (pode precisar esperar validacao)
-            still_red = await self.page.evaluate("""
+            # Verificar se preenchimento foi aceito
+            verify = await self.page.evaluate("""
             () => {
                 const inputs = document.querySelectorAll('input');
                 for (const inp of inputs) {
-                    // Verificar se eh o campo que acabamos de preencher
-                    if (inp.value === '318') {
+                    if (inp.value === '318' || inp.value.includes('318')) {
                         const style = window.getComputedStyle(inp);
-                        const bc = (style.borderColor || '').toLowerCase();
+                        const bc = [style.borderColor, style.borderTopColor].join(' ').toLowerCase();
                         const isStillRed = bc.includes('255, 0') || bc.includes('220, 53') || bc.includes('red');
-                        return isStillRed;
+                        
+                        // Verificar se campo "Nome" ao lado foi preenchido (indica sucesso)
+                        let p = inp.parentElement;
+                        for (let i = 0; i < 5 && p; i++) {
+                            const nomeInput = p.querySelector('input[disabled], input[readonly]');
+                            if (nomeInput && nomeInput !== inp && nomeInput.value.length > 0) {
+                                return { accepted: true, stillRed: isStillRed, nomeBanco: nomeInput.value };
+                            }
+                            p = p.parentElement;
+                        }
+                        
+                        return { accepted: !isStillRed, stillRed: isStillRed, nomeBanco: '' };
                     }
                 }
-                return false;
+                return { accepted: false, stillRed: true, nomeBanco: '' };
             }
             """)
             
-            if still_red:
-                logger.warning("    Campo ainda vermelho apos preencher — pode precisar de tab/enter")
-                # Tentar Tab para mover foco e acionar validacao
-                await self.page.keyboard.press("Tab")
+            if verify and verify.get("nomeBanco"):
+                logger.info(f"    Banco Destino = 318 ({verify['nomeBanco']}) — ACEITO pelo portal!")
+            elif verify and verify.get("accepted"):
+                logger.info("    Banco Destino = 318 — borda verde/normal — ACEITO!")
+            elif verify and verify.get("stillRed"):
+                logger.warning("    Campo ainda vermelho — tentando Enter + Tab extra...")
+                await self.page.keyboard.press("Enter")
                 await asyncio.sleep(1)
+                await self.page.keyboard.press("Tab")
+                await asyncio.sleep(2)
+            else:
+                logger.warning("    Status incerto — prosseguindo mesmo assim")
             
             logger.info("    Banco Destino = 318 — pronto para Simular!")
             return True
