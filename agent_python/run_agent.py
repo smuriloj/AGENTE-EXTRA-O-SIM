@@ -1,6 +1,6 @@
 """
 =============================================================================
-  EXTRATOR CNC v6.5d - Desktop 100% GUI com CONTROLE MANUAL
+  EXTRATOR CNC v6.6 - Desktop GUI + Learning Engine + Dados em Tempo Real
 =============================================================================
   - Tela 1: Login/credenciais
   - Tela 2: Dashboard com logs + BOTOES DE CONTROLE
@@ -202,7 +202,7 @@ class ConfigWindow:
         self.values = load_env_values()
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v6.5d")
+        self.root.title("Extrator CNC v6.6")
         self.root.resizable(False, False)
         
         w, h = 560, 680
@@ -388,7 +388,7 @@ class QueueLogHandler(logging.Handler):
 # =============================================================================
 class MainWindow:
     """
-    Dashboard v6.5d com:
+    Dashboard v6.6 com:
     - Top bar: titulo + status
     - Cards de metricas
     - PAINEL DE CONTROLE com botoes de acao
@@ -410,7 +410,7 @@ class MainWindow:
         self._client_counter = 0  # Contador real de clientes
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v6.5d")
+        self.root.title("Extrator CNC v6.6")
         
         w, h = 1100, 750
         sx = (self.root.winfo_screenwidth() - w) // 2
@@ -821,7 +821,7 @@ class MainWindow:
                     self._append_log(text, tag)
                     self._parse_log_for_cards(text)
                     
-                    # (v6.5d) Detectar ClientResult em logs para captura
+                    # Detectar ClientResult em logs para captura
                     if "ClientResult(" in text:
                         try:
                             parsed = _parse_client_result_str(text)
@@ -891,7 +891,7 @@ class MainWindow:
             except Exception:
                 pass
         
-        # ---- CLIENTE PROCESSADO (fix v6.5d) ----
+        # ---- CLIENTE PROCESSADO ----
         # Detecta "Cliente processado em Xs" nos logs
         if "cliente processado" in tl:
             try:
@@ -1034,7 +1034,9 @@ def _send_client_data(result, log_queue, logger):
         else:
             return
         
-        if client_dict and client_dict.get("cpf", "-") != "-":
+        # v6.6-fix: Rejeitar CPF vazio, "-", None ou whitespace
+        cpf_val = (client_dict or {}).get("cpf", "") or ""
+        if client_dict and cpf_val.strip() and cpf_val.strip() != "-":
             log_queue.put(("client_data", 0, client_dict))
     except Exception as e:
         if logger:
@@ -1212,7 +1214,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             logger.info("=" * 55)
             log_queue.put(("cmd_done", 0, "Navegador pronto. Iniciando modo automatico..."))
             
-            # (v6.5d) AUTO-START: Envia comando sessao automaticamente
+            # AUTO-START: Envia comando sessao automaticamente
             import time
             time.sleep(2)  # Pequena pausa para GUI estabilizar
             cmd_queue.put("sessao")
@@ -1288,7 +1290,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                 elif cmd == "processar":
                     try:
                         result = await flow.process_current_client()
-                        # (v6.5d) Enviar dados do cliente para GUI
+                        # Enviar dados do cliente para GUI
                         _send_client_data(result, log_queue, logger)
                         log_queue.put(("cmd_done", 0, f"Cliente processado: {result}"))
                     except Exception as e:

@@ -431,7 +431,8 @@ class LearningEngine:
         s["score"] = s["success"] / max(total, 1)
         
         if context:
-            s["contexts"][context] = s["contexts"].get(context, 0) + 1
+            ctx_key = str(context) if not isinstance(context, str) else context
+            s["contexts"][ctx_key] = s["contexts"].get(ctx_key, 0) + 1
 
     def get_strategy_score(self, name: str) -> float:
         """Retorna score de uma estrategia (0.0 a 1.0). Default 0.5 se desconhecida."""
