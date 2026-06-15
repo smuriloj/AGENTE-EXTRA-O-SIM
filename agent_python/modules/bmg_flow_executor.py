@@ -2638,12 +2638,48 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 await asyncio.sleep(1)
 
             # ============================================
-            # 4.3.5 (v6.4) FECHAR POPUPS BMG AGRESSIVO
+            # 4.3.5 (v6.7) FECHAR POPUPS BMG AGRESSIVO — COM RETRY
             # ============================================
             # Popups como "cliente vulneravel", "prova de vida", "script de atendimento"
             # aparecem LOGO APOS o cliente carregar. Fechar com JS direto + fallback.
-            logger.info("4.3.5 Fechamento agressivo de popups BMG...")
-            await self._close_bmg_known_popups()
+            # v6.7: LOOP com 3 tentativas porque popup pode demorar a renderizar
+            logger.info("4.3.5 [v6.7] Fechamento agressivo de popups BMG (com retry)...")
+            for popup_attempt in range(3):
+                closed_count = await self._close_bmg_known_popups()
+                if closed_count > 0:
+                    logger.info(f"  Popup(s) fechado(s) na tentativa {popup_attempt + 1}")
+                    await asyncio.sleep(1.5)
+                    # Tentar fechar mais (podem aparecer em cascata)
+                    continue
+                if popup_attempt == 0:
+                    await asyncio.sleep(1)  # Esperar popup renderizar
+                else:
+                    break
+            
+            # v6.7: FALLBACK PLAYWRIGHT — clicar "Fechar" diretamente se JS falhou
+            # Resolve o caso onde _close_bmg_known_popups nao achou o modal
+            # mas o botao "Fechar" esta visivel na tela
+            try:
+                fechar_selectors = [
+                    "button:has-text('Fechar')",
+                    ".modal.show button:has-text('Fechar')",
+                    ".modal button:has-text('Fechar')",
+                    "[role='dialog'] button:has-text('Fechar')",
+                    "button.btn:has-text('Fechar')",
+                    "button.btn-default:has-text('Fechar')",
+                ]
+                for sel in fechar_selectors:
+                    try:
+                        btn = await self.page.query_selector(sel)
+                        if btn and await btn.is_visible():
+                            await btn.click()
+                            logger.info(f"  [v6.7 FALLBACK] Botao 'Fechar' clicado via Playwright: {sel}")
+                            await asyncio.sleep(1.5)
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
             
             # ============================================
             # 4.3.8 (v6.7) VERIFICACAO PROATIVA: BANCO DESTINO = 318 SEMPRE!
@@ -2988,10 +3024,14 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                     const details = [];
                     
                     // Buscar TODOS os modais visiveis
+                    // v6.7: Adicionados seletores extras para portal BMG
                     const modalSelectors = [
-                        '.modal.show', '.modal[style*="display: block"]',
+                        '.modal.show', '.modal.in', '.modal[style*="display: block"]',
+                        '.modal[style*="display:block"]', '.modal:not([style*="display: none"])',
                         '[role="dialog"]', '.swal2-container', '.bootbox.modal',
-                        '.ui-dialog',
+                        '.ui-dialog', '.modal-dialog', '.modal-content',
+                        '[class*="modal"][class*="show"]', '[class*="modal"][class*="in"]',
+                        '.fade.in', '.fade.show',
                     ];
                     
                     let modals = [];
@@ -3004,9 +3044,28 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                         }
                     }
                     
-                    // Se nenhum modal encontrado por seletor, verificar no body inteiro
+                    // Se nenhum modal encontrado por seletor, buscar por overlay/backdrop/div com z-index alto
                     if (modals.length === 0) {
-                        // Talvez o portal use um sistema custom de modal
+                        // v6.7: Buscar divs com z-index alto que parecem modais
+                        const allDivs = document.querySelectorAll('div, section, aside');
+                        for (const div of allDivs) {
+                            const style = window.getComputedStyle(div);
+                            const zIndex = parseInt(style.zIndex) || 0;
+                            const pos = style.position;
+                            const rect = div.getBoundingClientRect();
+                            // Modal tipicamente: position fixed/absolute, z-index alto, visivel
+                            if (zIndex >= 1000 && (pos === 'fixed' || pos === 'absolute') &&
+                                rect.width > 100 && rect.height > 100) {
+                                const txt = (div.innerText || '').toLowerCase();
+                                if (knownPopups.some(p => txt.includes(p.text))) {
+                                    modals.push(div);
+                                }
+                            }
+                        }
+                    }
+                    
+                    if (modals.length === 0) {
+                        // Ultimo fallback: verificar body inteiro
                         const bodyText = document.body.innerText.toLowerCase();
                         const hasPopupText = knownPopups.some(p => bodyText.includes(p.text));
                         if (!hasPopupText) {

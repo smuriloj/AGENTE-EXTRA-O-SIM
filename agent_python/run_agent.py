@@ -1,6 +1,6 @@
 """
 =============================================================================
-  EXTRATOR CNC v6.6 - Desktop GUI + Learning Engine + Dados em Tempo Real
+  EXTRATOR CNC v6.7 - Desktop GUI + Learning Engine + Dados em Tempo Real
 =============================================================================
   - Tela 1: Login/credenciais
   - Tela 2: Dashboard com logs + BOTOES DE CONTROLE
@@ -202,7 +202,7 @@ class ConfigWindow:
         self.values = load_env_values()
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v6.6")
+        self.root.title("Extrator CNC v6.7")
         self.root.resizable(False, False)
         
         w, h = 560, 680
@@ -410,7 +410,7 @@ class MainWindow:
         self._client_counter = 0  # Contador real de clientes
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v6.6")
+        self.root.title("Extrator CNC v6.7")
         
         w, h = 1100, 750
         sx = (self.root.winfo_screenwidth() - w) // 2
@@ -1210,7 +1210,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             main_window.running = True
             
             logger.info("=" * 55)
-            logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica (v6.6)...")
+            logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica (v6.7)...")
             logger.info("=" * 55)
             log_queue.put(("cmd_done", 0, "Navegador pronto. Iniciando modo automatico..."))
             
@@ -1335,7 +1335,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                 elif cmd == "sessao":
                     try:
                         logger.info("=" * 55)
-                        logger.info("  SESSAO COMPLETA — Modo automatico (v6.6)")
+                        logger.info("  SESSAO COMPLETA — Modo automatico (v6.7)")
                         logger.info("=" * 55)
                         log_queue.put(("status", 1, "EXECUTANDO"))
                         
