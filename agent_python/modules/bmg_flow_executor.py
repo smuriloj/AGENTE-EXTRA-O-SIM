@@ -1106,7 +1106,7 @@ IMPORTANTE:
         try:
             # 1.1 Navegar para login
             logger.info(f"Navegando para: {login_url}")
-            await self.page.goto(login_url, wait_until="networkidle")
+            await self.page.goto(login_url, wait_until="networkidle", timeout=20000)
             await self.page.wait_for_selector("#username", state="visible", timeout=15000)
             logger.info("Pagina de login carregada")
 
@@ -6916,7 +6916,7 @@ Retorne JSON:
         """Recarrega pagina e verifica estado"""
         logger.warning("RECOVERY: Recarregando pagina...")
         try:
-            await self.page.reload(wait_until="networkidle")
+            await self.page.reload(wait_until="networkidle", timeout=20000)
             await asyncio.sleep(3)
             
             current_url = self.page.url

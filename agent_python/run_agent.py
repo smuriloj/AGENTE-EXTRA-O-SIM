@@ -418,9 +418,12 @@ class MainWindow:
         # BMG Drainer
         self._drainer_engine = None
         self._drainer_thread = None
-        self._drainer_leads = []  # Leads do drainer
+        self._drainer_leads = []
         self._drainer_lead_counter = 0
         self._drainer_accepted_terms = False
+        self._pw_context = None  # Playwright context (compartilhado pelo agent thread)
+        self._pw_page = None     # Playwright page
+        self._login_manager = None  # Sera inicializado em _build_drainer_tab
         
         self.root = tk.Tk()
         self.root.title("Extrator CNC v7.1")
@@ -728,270 +731,646 @@ class MainWindow:
         self.tab_clients_btn.configure(text=f"  CLIENTES ({self._client_counter})  ")
     
     # ================================================================
-    # BMG DRAINER — Construir aba completa
+    # BMG DRAINER v2.0 — Construir aba completa
     # ================================================================
     def _build_drainer_tab(self):
-        """Constroi toda a interface da aba BMG Drainer."""
+        """Constroi toda a interface da aba BMG Drainer v2.0.
+        
+        Inclui:
+        - Importacao de sessao do Playwright (PREFERENCIAL)
+        - Multi-login com persistencia (LoginManager)
+        - Sub-abas: LOG + LEADS (Treeview)
+        - Controles de drenagem
+        """
         parent = self.tab_drainer
-        
-        # Canvas + Scrollbar para conteudo scrollavel
-        canvas = tk.Canvas(parent, bg=BG, highlightthickness=0)
-        scrollbar_d = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        scroll_frame = tk.Frame(canvas, bg=BG)
-        
-        scroll_frame.bind("<Configure>",
-                          lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=scroll_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar_d.set)
-        
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar_d.pack(side="right", fill="y")
-        
-        # Bind mousewheel
-        def _on_mousewheel(event):
-            canvas.yview_scroll(int(-1*(event.delta/120)), "units")
-        canvas.bind_all("<MouseWheel>", _on_mousewheel, add="+")
-        
-        # ---- SECAO 1: LOGIN BMG ----
-        sec_login = tk.LabelFrame(scroll_frame, text=" LOGIN BMG ",
-                                   font=("Segoe UI", 10, "bold"),
-                                   fg=ACCENT, bg=BG, labelanchor="nw",
-                                   bd=1, relief="groove",
-                                   highlightbackground="#3a3f5a")
-        sec_login.pack(fill="x", padx=8, pady=(8, 4))
-        
-        row_user = tk.Frame(sec_login, bg=BG)
-        row_user.pack(fill="x", padx=8, pady=(8, 3))
-        tk.Label(row_user, text="Usuario:", font=("Segoe UI", 9),
-                 fg=FG, bg=BG, width=10, anchor="w").pack(side="left")
-        self.dr_user = tk.Entry(row_user, font=("Consolas", 10), bg=BG3, fg=FG,
-                                insertbackground=FG, relief="flat",
-                                highlightthickness=1, highlightcolor=ACCENT,
-                                highlightbackground="#3a3f5a")
-        self.dr_user.insert(0, self.config.get("username", ""))
-        self.dr_user.pack(side="left", fill="x", expand=True, ipady=3)
-        
-        row_pass = tk.Frame(sec_login, bg=BG)
-        row_pass.pack(fill="x", padx=8, pady=(0, 3))
-        tk.Label(row_pass, text="Senha:", font=("Segoe UI", 9),
-                 fg=FG, bg=BG, width=10, anchor="w").pack(side="left")
-        self.dr_pass = tk.Entry(row_pass, font=("Consolas", 10), bg=BG3, fg=FG,
-                                insertbackground=FG, relief="flat", show="*",
-                                highlightthickness=1, highlightcolor=ACCENT,
-                                highlightbackground="#3a3f5a")
-        self.dr_pass.insert(0, self.config.get("password", ""))
-        self.dr_pass.pack(side="left", fill="x", expand=True, ipady=3)
-        
-        self.dr_show_pw = tk.BooleanVar(value=False)
-        tk.Button(row_pass, text="O", font=("Segoe UI", 8), bg="#3a3f5a",
-                  fg=FG, relief="flat", width=3, cursor="hand2",
-                  command=self._dr_toggle_password).pack(side="left", padx=(3, 0))
-        
-        row_login_btns = tk.Frame(sec_login, bg=BG)
-        row_login_btns.pack(fill="x", padx=8, pady=(3, 8))
-        
-        self.dr_btn_login = tk.Button(row_login_btns, text="  LOGAR  ",
-                                       font=("Segoe UI", 9, "bold"), bg=GREEN, fg="#fff",
-                                       relief="flat", cursor="hand2",
-                                       command=self._dr_do_login)
-        self.dr_btn_login.pack(side="left")
-        
-        self.dr_btn_logout = tk.Button(row_login_btns, text="  DESCONECTAR  ",
-                                        font=("Segoe UI", 9, "bold"), bg=RED, fg="#fff",
-                                        relief="flat", cursor="hand2", state="disabled",
-                                        command=self._dr_do_logout)
-        self.dr_btn_logout.pack(side="left", padx=(5, 0))
-        
-        self.dr_status = tk.Label(row_login_btns, text="  DESCONECTADO  ",
+
+        # Inicializar LoginManager
+        data_dir = str(BASE_DIR / "data")
+        os.makedirs(data_dir, exist_ok=True)
+        try:
+            from modules.bmg_drainer import LoginManager
+            self._login_manager = LoginManager(data_dir)
+        except ImportError:
+            self._login_manager = None
+
+        # --- FRAME SUPERIOR: Login + Campanhas + Config ---
+        top_frame = tk.Frame(parent, bg=BG)
+        top_frame.pack(fill="x", padx=0, pady=0)
+
+        # Canvas + Scrollbar para conteudo superior scrollavel
+        top_canvas = tk.Canvas(top_frame, bg=BG, highlightthickness=0, height=340)
+        top_sb = ttk.Scrollbar(top_frame, orient="vertical", command=top_canvas.yview)
+        top_inner = tk.Frame(top_canvas, bg=BG)
+
+        top_inner.bind("<Configure>",
+                       lambda e: top_canvas.configure(scrollregion=top_canvas.bbox("all")))
+        top_canvas.create_window((0, 0), window=top_inner, anchor="nw")
+        top_canvas.configure(yscrollcommand=top_sb.set)
+        top_canvas.pack(side="left", fill="both", expand=True)
+        top_sb.pack(side="right", fill="y")
+
+        def _on_mousewheel_top(event):
+            top_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        top_canvas.bind_all("<MouseWheel>", _on_mousewheel_top, add="+")
+
+        # ============================================================
+        # SECAO 1: SESSAO / LOGIN
+        # ============================================================
+        sec_session = tk.LabelFrame(top_inner, text=" SESSAO BMG ",
+                                     font=("Segoe UI", 10, "bold"),
+                                     fg=ACCENT, bg=BG, labelanchor="nw",
+                                     bd=1, relief="groove",
+                                     highlightbackground="#3a3f5a")
+        sec_session.pack(fill="x", padx=8, pady=(8, 4))
+
+        # --- Botao IMPORTAR SESSAO (mais destaque) ---
+        row_import = tk.Frame(sec_session, bg=BG)
+        row_import.pack(fill="x", padx=8, pady=(8, 4))
+
+        self.dr_btn_import = tk.Button(
+            row_import, text="  IMPORTAR SESSAO DO NAVEGADOR  ",
+            font=("Segoe UI", 10, "bold"), bg=PURPLE, fg="#fff",
+            relief="flat", cursor="hand2", activebackground="#9c27b0",
+            command=self._dr_import_session)
+        self.dr_btn_import.pack(side="left", ipady=4)
+
+        self.dr_import_status = tk.Label(
+            row_import, text="  Navegador nao detectado  ",
+            font=("Segoe UI", 8), fg=FG2, bg=BG)
+        self.dr_import_status.pack(side="left", padx=(8, 0))
+
+        # --- Status de conexao ---
+        row_status = tk.Frame(sec_session, bg=BG)
+        row_status.pack(fill="x", padx=8, pady=(0, 4))
+
+        self.dr_status = tk.Label(row_status, text="  DESCONECTADO  ",
                                    font=("Segoe UI", 9, "bold"), fg="#fff",
                                    bg="#555", padx=6, pady=1)
-        self.dr_status.pack(side="right")
-        
-        # ---- SECAO 2: CAMPANHAS ----
-        sec_camp = tk.LabelFrame(scroll_frame, text=" CAMPANHAS DISPONIVEIS ",
+        self.dr_status.pack(side="left")
+
+        self.dr_btn_logout = tk.Button(
+            row_status, text="  DESCONECTAR  ",
+            font=("Segoe UI", 8, "bold"), bg=RED, fg="#fff",
+            relief="flat", cursor="hand2", state="disabled",
+            command=self._dr_do_logout)
+        self.dr_btn_logout.pack(side="left", padx=(8, 0))
+
+        # --- Separador visual ---
+        tk.Frame(sec_session, bg="#3a3f5a", height=1).pack(fill="x", padx=8, pady=4)
+
+        # --- Multi-Login Gerenciamento ---
+        row_multilogin_title = tk.Frame(sec_session, bg=BG)
+        row_multilogin_title.pack(fill="x", padx=8, pady=(0, 2))
+        tk.Label(row_multilogin_title, text="Logins Salvos (HTTP fallback):",
+                 font=("Segoe UI", 9, "bold"), fg=CYAN, bg=BG).pack(side="left")
+
+        row_login_select = tk.Frame(sec_session, bg=BG)
+        row_login_select.pack(fill="x", padx=8, pady=(0, 3))
+
+        self.dr_login_combo = ttk.Combobox(
+            row_login_select, font=("Consolas", 9), state="readonly", width=40)
+        self.dr_login_combo.pack(side="left", fill="x", expand=True)
+        self.dr_login_combo.bind("<<ComboboxSelected>>", self._dr_on_login_selected)
+
+        self.dr_btn_login_http = tk.Button(
+            row_login_select, text="  LOGAR HTTP  ",
+            font=("Segoe UI", 8, "bold"), bg=GREEN, fg="#fff",
+            relief="flat", cursor="hand2",
+            command=self._dr_do_login)
+        self.dr_btn_login_http.pack(side="left", padx=(4, 0))
+
+        self.dr_btn_del_login = tk.Button(
+            row_login_select, text="  REMOVER  ",
+            font=("Segoe UI", 8), bg=RED, fg="#fff",
+            relief="flat", cursor="hand2",
+            command=self._dr_remove_login)
+        self.dr_btn_del_login.pack(side="left", padx=(4, 0))
+
+        # --- Campos para novo login ---
+        row_new_login = tk.Frame(sec_session, bg=BG)
+        row_new_login.pack(fill="x", padx=8, pady=(2, 3))
+
+        tk.Label(row_new_login, text="Dono:", font=("Segoe UI", 8),
+                 fg=FG2, bg=BG).pack(side="left")
+        self.dr_owner_name = tk.Entry(
+            row_new_login, font=("Consolas", 9), bg=BG3, fg=FG,
+            insertbackground=FG, relief="flat", width=14,
+            highlightthickness=1, highlightcolor=ACCENT,
+            highlightbackground="#3a3f5a")
+        self.dr_owner_name.pack(side="left", ipady=2, padx=(2, 4))
+
+        tk.Label(row_new_login, text="CPF:", font=("Segoe UI", 8),
+                 fg=FG2, bg=BG).pack(side="left")
+        self.dr_user = tk.Entry(
+            row_new_login, font=("Consolas", 9), bg=BG3, fg=FG,
+            insertbackground=FG, relief="flat", width=16,
+            highlightthickness=1, highlightcolor=ACCENT,
+            highlightbackground="#3a3f5a")
+        self.dr_user.pack(side="left", ipady=2, padx=(2, 4))
+
+        tk.Label(row_new_login, text="Senha:", font=("Segoe UI", 8),
+                 fg=FG2, bg=BG).pack(side="left")
+        self.dr_pass = tk.Entry(
+            row_new_login, font=("Consolas", 9), bg=BG3, fg=FG,
+            insertbackground=FG, relief="flat", show="*", width=14,
+            highlightthickness=1, highlightcolor=ACCENT,
+            highlightbackground="#3a3f5a")
+        self.dr_pass.pack(side="left", ipady=2, padx=(2, 4))
+
+        self.dr_btn_save_login = tk.Button(
+            row_new_login, text=" SALVAR ",
+            font=("Segoe UI", 8, "bold"), bg=CYAN, fg="#000",
+            relief="flat", cursor="hand2",
+            command=self._dr_save_login)
+        self.dr_btn_save_login.pack(side="left", padx=(2, 0))
+
+        # Preencher com .env como padrao
+        env_user = self.config.get("username", "")
+        env_pass = self.config.get("password", "")
+        if env_user:
+            self.dr_user.insert(0, env_user)
+        if env_pass:
+            self.dr_pass.insert(0, env_pass)
+
+        # Carregar logins salvos no combo
+        self._dr_refresh_logins_combo()
+
+        # ============================================================
+        # SECAO 2: CAMPANHAS
+        # ============================================================
+        sec_camp = tk.LabelFrame(top_inner, text=" CAMPANHAS DISPONIVEIS ",
                                   font=("Segoe UI", 10, "bold"),
                                   fg=ACCENT, bg=BG, labelanchor="nw",
                                   bd=1, relief="groove",
                                   highlightbackground="#3a3f5a")
         sec_camp.pack(fill="x", padx=8, pady=4)
-        
+
         row_camp_btns = tk.Frame(sec_camp, bg=BG)
         row_camp_btns.pack(fill="x", padx=8, pady=(8, 4))
-        
-        self.dr_btn_refresh = tk.Button(row_camp_btns, text="  ATUALIZAR LISTA  ",
-                                         font=("Segoe UI", 9, "bold"), bg=CYAN, fg="#000",
-                                         relief="flat", cursor="hand2", state="disabled",
-                                         command=self._dr_refresh_campanhas)
+
+        self.dr_btn_refresh = tk.Button(
+            row_camp_btns, text="  ATUALIZAR LISTA  ",
+            font=("Segoe UI", 9, "bold"), bg=CYAN, fg="#000",
+            relief="flat", cursor="hand2",
+            command=self._dr_refresh_campanhas)
         self.dr_btn_refresh.pack(side="left")
-        
-        self.dr_btn_sel_all = tk.Button(row_camp_btns, text="Sel. Tudo",
-                                         font=("Segoe UI", 8), bg=BG3, fg=FG,
-                                         relief="flat", cursor="hand2",
-                                         command=lambda: self._dr_select_all(True))
+
+        self.dr_btn_sel_all = tk.Button(
+            row_camp_btns, text="Sel. Tudo",
+            font=("Segoe UI", 8), bg=BG3, fg=FG,
+            relief="flat", cursor="hand2",
+            command=lambda: self._dr_select_all(True))
         self.dr_btn_sel_all.pack(side="left", padx=(8, 2))
-        
-        self.dr_btn_sel_none = tk.Button(row_camp_btns, text="Limpar",
-                                          font=("Segoe UI", 8), bg=BG3, fg=FG,
-                                          relief="flat", cursor="hand2",
-                                          command=lambda: self._dr_select_all(False))
+
+        self.dr_btn_sel_none = tk.Button(
+            row_camp_btns, text="Limpar",
+            font=("Segoe UI", 8), bg=BG3, fg=FG,
+            relief="flat", cursor="hand2",
+            command=lambda: self._dr_select_all(False))
         self.dr_btn_sel_none.pack(side="left")
-        
-        self.dr_lbl_camp_count = tk.Label(row_camp_btns, text="0 campanhas",
-                                           font=("Segoe UI", 8), fg=FG2, bg=BG)
+
+        self.dr_lbl_camp_count = tk.Label(
+            row_camp_btns, text="0 campanhas",
+            font=("Segoe UI", 8), fg=FG2, bg=BG)
         self.dr_lbl_camp_count.pack(side="right")
-        
-        # Frame para lista de campanhas com checkboxes
+
+        # Frame para lista de campanhas
         camp_list_frame = tk.Frame(sec_camp, bg="#0a0d1a")
         camp_list_frame.pack(fill="x", padx=8, pady=(0, 8))
-        
-        camp_canvas = tk.Canvas(camp_list_frame, bg="#0a0d1a", height=120,
+
+        camp_canvas = tk.Canvas(camp_list_frame, bg="#0a0d1a", height=100,
                                 highlightthickness=0)
         camp_sb = ttk.Scrollbar(camp_list_frame, orient="vertical",
                                 command=camp_canvas.yview)
         self.dr_camp_inner = tk.Frame(camp_canvas, bg="#0a0d1a")
-        
-        self.dr_camp_inner.bind("<Configure>",
-                                lambda e: camp_canvas.configure(scrollregion=camp_canvas.bbox("all")))
+
+        self.dr_camp_inner.bind(
+            "<Configure>",
+            lambda e: camp_canvas.configure(scrollregion=camp_canvas.bbox("all")))
         camp_canvas.create_window((0, 0), window=self.dr_camp_inner, anchor="nw")
         camp_canvas.configure(yscrollcommand=camp_sb.set)
-        
+
         camp_canvas.pack(side="left", fill="both", expand=True)
         camp_sb.pack(side="right", fill="y")
-        
-        self.dr_campanhas_vars = []  # Lista de (BooleanVar, botao_dict)
-        self.dr_campanhas_raw = []   # Lista de botao_dict originais
-        
-        # Placeholder
+
+        self.dr_campanhas_vars = []
+        self.dr_campanhas_raw = []
+
         self.dr_camp_placeholder = tk.Label(
-            self.dr_camp_inner, text="Faca login e clique 'Atualizar Lista'",
+            self.dr_camp_inner,
+            text="Conecte-se e clique 'Atualizar Lista'",
             font=("Segoe UI", 9), fg=FG2, bg="#0a0d1a")
         self.dr_camp_placeholder.pack(padx=10, pady=10)
-        
-        # ---- SECAO 3: CONFIGURACOES ----
-        sec_cfg = tk.LabelFrame(scroll_frame, text=" CONFIGURACOES ",
-                                 font=("Segoe UI", 10, "bold"),
-                                 fg=ACCENT, bg=BG, labelanchor="nw",
-                                 bd=1, relief="groove",
-                                 highlightbackground="#3a3f5a")
+
+        # ============================================================
+        # SECAO 3: CONFIGURACOES + CONTROLES
+        # ============================================================
+        sec_cfg = tk.Frame(top_inner, bg=BG)
         sec_cfg.pack(fill="x", padx=8, pady=4)
-        
+
         row_cfg1 = tk.Frame(sec_cfg, bg=BG)
-        row_cfg1.pack(fill="x", padx=8, pady=(8, 3))
-        
+        row_cfg1.pack(fill="x", pady=(0, 3))
+
         tk.Label(row_cfg1, text="Delay (s):", font=("Segoe UI", 9),
                  fg=FG, bg=BG).pack(side="left")
-        self.dr_delay_min = tk.Entry(row_cfg1, font=("Consolas", 10), bg=BG3, fg=FG,
-                                      insertbackground=FG, relief="flat", width=4,
-                                      highlightthickness=1, highlightcolor=ACCENT,
-                                      highlightbackground="#3a3f5a")
+        self.dr_delay_min = tk.Entry(
+            row_cfg1, font=("Consolas", 10), bg=BG3, fg=FG,
+            insertbackground=FG, relief="flat", width=4,
+            highlightthickness=1, highlightcolor=ACCENT,
+            highlightbackground="#3a3f5a")
         self.dr_delay_min.insert(0, "3")
         self.dr_delay_min.pack(side="left", ipady=2, padx=(3, 0))
         tk.Label(row_cfg1, text="a", font=("Segoe UI", 9),
                  fg=FG2, bg=BG).pack(side="left", padx=3)
-        self.dr_delay_max = tk.Entry(row_cfg1, font=("Consolas", 10), bg=BG3, fg=FG,
-                                      insertbackground=FG, relief="flat", width=4,
-                                      highlightthickness=1, highlightcolor=ACCENT,
-                                      highlightbackground="#3a3f5a")
+        self.dr_delay_max = tk.Entry(
+            row_cfg1, font=("Consolas", 10), bg=BG3, fg=FG,
+            insertbackground=FG, relief="flat", width=4,
+            highlightthickness=1, highlightcolor=ACCENT,
+            highlightbackground="#3a3f5a")
         self.dr_delay_max.insert(0, "8")
         self.dr_delay_max.pack(side="left", ipady=2)
-        
+
         tk.Label(row_cfg1, text="  Salvar a cada:", font=("Segoe UI", 9),
-                 fg=FG, bg=BG).pack(side="left", padx=(15, 0))
-        self.dr_save_interval = tk.Entry(row_cfg1, font=("Consolas", 10), bg=BG3, fg=FG,
-                                          insertbackground=FG, relief="flat", width=5,
-                                          highlightthickness=1, highlightcolor=ACCENT,
-                                          highlightbackground="#3a3f5a")
+                 fg=FG, bg=BG).pack(side="left", padx=(12, 0))
+        self.dr_save_interval = tk.Entry(
+            row_cfg1, font=("Consolas", 10), bg=BG3, fg=FG,
+            insertbackground=FG, relief="flat", width=5,
+            highlightthickness=1, highlightcolor=ACCENT,
+            highlightbackground="#3a3f5a")
         self.dr_save_interval.insert(0, "50")
         self.dr_save_interval.pack(side="left", ipady=2, padx=(3, 0))
         tk.Label(row_cfg1, text="leads", font=("Segoe UI", 9),
                  fg=FG2, bg=BG).pack(side="left", padx=(3, 0))
-        
+
         row_cfg2 = tk.Frame(sec_cfg, bg=BG)
-        row_cfg2.pack(fill="x", padx=8, pady=(0, 8))
-        
+        row_cfg2.pack(fill="x", pady=(0, 3))
+
         tk.Label(row_cfg2, text="Pasta destino:", font=("Segoe UI", 9),
                  fg=FG, bg=BG).pack(side="left")
-        self.dr_output_dir = tk.Entry(row_cfg2, font=("Consolas", 9), bg=BG3, fg=FG,
-                                       insertbackground=FG, relief="flat",
-                                       highlightthickness=1, highlightcolor=ACCENT,
-                                       highlightbackground="#3a3f5a")
+        self.dr_output_dir = tk.Entry(
+            row_cfg2, font=("Consolas", 9), bg=BG3, fg=FG,
+            insertbackground=FG, relief="flat",
+            highlightthickness=1, highlightcolor=ACCENT,
+            highlightbackground="#3a3f5a")
         default_output = str(Path.home() / "Desktop" / "BMG_Leads")
         self.dr_output_dir.insert(0, default_output)
         self.dr_output_dir.pack(side="left", fill="x", expand=True, ipady=2, padx=(3, 3))
         tk.Button(row_cfg2, text="...", font=("Segoe UI", 9, "bold"), bg="#3a3f5a",
                   fg=FG, relief="flat", width=4, cursor="hand2",
                   command=self._dr_browse_output).pack(side="right")
-        
-        # ---- SECAO 4: CONTROLES ----
-        sec_ctrl = tk.Frame(scroll_frame, bg=BG)
-        sec_ctrl.pack(fill="x", padx=8, pady=4)
-        
-        self.dr_btn_start = tk.Button(sec_ctrl, text="  INICIAR DRENAGEM  ",
-                                       font=("Segoe UI", 11, "bold"), bg=GREEN, fg="#fff",
-                                       relief="flat", cursor="hand2", state="disabled",
-                                       command=self._dr_start)
-        self.dr_btn_start.pack(side="left", ipady=4)
-        
-        self.dr_btn_pause = tk.Button(sec_ctrl, text="  PAUSAR  ",
-                                       font=("Segoe UI", 10, "bold"), bg=ORANGE, fg="#fff",
-                                       relief="flat", cursor="hand2", state="disabled",
-                                       command=self._dr_pause)
-        self.dr_btn_pause.pack(side="left", padx=(8, 0), ipady=4)
-        
-        self.dr_btn_stop = tk.Button(sec_ctrl, text="  PARAR  ",
-                                      font=("Segoe UI", 10, "bold"), bg=RED, fg="#fff",
-                                      relief="flat", cursor="hand2", state="disabled",
-                                      command=self._dr_stop)
-        self.dr_btn_stop.pack(side="left", padx=(8, 0), ipady=4)
-        
-        self.dr_btn_export = tk.Button(sec_ctrl, text="  EXPORTAR XLSX  ",
-                                        font=("Segoe UI", 9, "bold"), bg="#ff6f00", fg="#fff",
-                                        relief="flat", cursor="hand2",
-                                        command=self._dr_export_manual)
-        self.dr_btn_export.pack(side="right", ipady=4)
-        
+
+        # --- Botoes de controle ---
+        row_ctrl = tk.Frame(sec_cfg, bg=BG)
+        row_ctrl.pack(fill="x", pady=(4, 0))
+
+        self.dr_btn_start = tk.Button(
+            row_ctrl, text="  INICIAR DRENAGEM  ",
+            font=("Segoe UI", 10, "bold"), bg=GREEN, fg="#fff",
+            relief="flat", cursor="hand2", state="disabled",
+            command=self._dr_start)
+        self.dr_btn_start.pack(side="left", ipady=3)
+
+        self.dr_btn_pause = tk.Button(
+            row_ctrl, text="  PAUSAR  ",
+            font=("Segoe UI", 9, "bold"), bg=ORANGE, fg="#fff",
+            relief="flat", cursor="hand2", state="disabled",
+            command=self._dr_pause)
+        self.dr_btn_pause.pack(side="left", padx=(6, 0), ipady=3)
+
+        self.dr_btn_stop = tk.Button(
+            row_ctrl, text="  PARAR  ",
+            font=("Segoe UI", 9, "bold"), bg=RED, fg="#fff",
+            relief="flat", cursor="hand2", state="disabled",
+            command=self._dr_stop)
+        self.dr_btn_stop.pack(side="left", padx=(6, 0), ipady=3)
+
+        self.dr_btn_export = tk.Button(
+            row_ctrl, text="  EXPORTAR XLSX  ",
+            font=("Segoe UI", 9, "bold"), bg="#ff6f00", fg="#fff",
+            relief="flat", cursor="hand2",
+            command=self._dr_export_manual)
+        self.dr_btn_export.pack(side="right", ipady=3)
+
         # Stats label
-        self.dr_lbl_stats = tk.Label(scroll_frame, text="Leads: 0 | Erros: 0 | Filas: 0",
-                                      font=("Consolas", 9), fg=FG2, bg=BG)
+        self.dr_lbl_stats = tk.Label(
+            top_inner, text="Leads: 0 | Erros: 0 | Filas: 0",
+            font=("Consolas", 9), fg=FG2, bg=BG)
         self.dr_lbl_stats.pack(fill="x", padx=8, pady=(2, 4))
-        
-        # ---- SECAO 5: LOG DRAINER ----
-        sec_log = tk.LabelFrame(scroll_frame, text=" LOG DRENAGEM ",
-                                 font=("Segoe UI", 10, "bold"),
-                                 fg=ACCENT, bg=BG, labelanchor="nw",
-                                 bd=1, relief="groove",
-                                 highlightbackground="#3a3f5a")
-        sec_log.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        
+
+        # ============================================================
+        # SECAO 4: SUB-ABAS — LOG + LEADS
+        # ============================================================
+        subtab_bar = tk.Frame(parent, bg=BG2)
+        subtab_bar.pack(fill="x", padx=8, pady=(0, 0))
+
+        self.dr_subtab_log_btn = tk.Button(
+            subtab_bar, text="  LOG DRENAGEM  ",
+            font=("Segoe UI", 9, "bold"), bg=ACCENT, fg="#000",
+            relief="flat", cursor="hand2",
+            command=lambda: self._dr_switch_subtab("log"))
+        self.dr_subtab_log_btn.pack(side="left", padx=(0, 2))
+
+        self.dr_subtab_leads_btn = tk.Button(
+            subtab_bar, text="  LEADS EXTRAIDOS (0)  ",
+            font=("Segoe UI", 9, "bold"), bg=BG3, fg=FG2,
+            relief="flat", cursor="hand2",
+            command=lambda: self._dr_switch_subtab("leads"))
+        self.dr_subtab_leads_btn.pack(side="left")
+
+        # --- Sub-frame LOG ---
+        self.dr_subtab_log = tk.Frame(parent, bg=BG)
+        self.dr_subtab_log.pack(fill="both", expand=True, padx=8, pady=(2, 8))
+
         self.dr_log_text = scrolledtext.ScrolledText(
-            sec_log, font=("Consolas", 9), bg="#0a0d1a", fg="#70789a",
+            self.dr_subtab_log, font=("Consolas", 9), bg="#0a0d1a", fg="#70789a",
             insertbackground=FG, relief="flat", highlightthickness=0,
-            wrap="word", state="disabled", height=10
-        )
-        self.dr_log_text.pack(fill="both", expand=True, padx=4, pady=4)
-        
+            wrap="word", state="disabled", height=12)
+        self.dr_log_text.pack(fill="both", expand=True, padx=2, pady=2)
+
         self.dr_log_text.tag_configure("INFO", foreground="#70a0d0")
         self.dr_log_text.tag_configure("WARNING", foreground=ORANGE)
         self.dr_log_text.tag_configure("ERROR", foreground=RED)
         self.dr_log_text.tag_configure("SUCCESS", foreground=GREEN)
         self.dr_log_text.tag_configure("HEADER", foreground=ACCENT,
                                         font=("Consolas", 9, "bold"))
-    
+        self.dr_log_text.tag_configure("IMPORT", foreground=PURPLE,
+                                        font=("Consolas", 9, "bold"))
+
+        # --- Sub-frame LEADS (Treeview) ---
+        self.dr_subtab_leads = tk.Frame(parent, bg=BG)
+        # NAO faz pack aqui — fica oculta inicialmente
+
+        # Treeview com colunas do lead
+        lead_cols = ("num", "cpf", "nome", "telefones", "entidade",
+                     "matricula", "beneficio", "uf", "renda_bruta",
+                     "banco_origem", "fila_origem", "capturado_em")
+        self.dr_lead_tree = ttk.Treeview(
+            self.dr_subtab_leads, columns=lead_cols,
+            show="headings", height=15)
+
+        col_config = {
+            "num": ("#", 40),
+            "cpf": ("CPF", 110),
+            "nome": ("Nome", 180),
+            "telefones": ("Telefones", 120),
+            "entidade": ("Entidade", 120),
+            "matricula": ("Matricula", 80),
+            "beneficio": ("Tipo Beneficio", 100),
+            "uf": ("UF", 40),
+            "renda_bruta": ("Renda Bruta", 90),
+            "banco_origem": ("Banco Origem", 100),
+            "fila_origem": ("Fila", 100),
+            "capturado_em": ("Capturado Em", 130),
+        }
+
+        for col_id, (heading, width) in col_config.items():
+            self.dr_lead_tree.heading(col_id, text=heading)
+            self.dr_lead_tree.column(col_id, width=width, minwidth=30)
+
+        # Scrollbars
+        lead_ysb = ttk.Scrollbar(self.dr_subtab_leads, orient="vertical",
+                                  command=self.dr_lead_tree.yview)
+        lead_xsb = ttk.Scrollbar(self.dr_subtab_leads, orient="horizontal",
+                                  command=self.dr_lead_tree.xview)
+        self.dr_lead_tree.configure(yscrollcommand=lead_ysb.set,
+                                     xscrollcommand=lead_xsb.set)
+
+        self.dr_lead_tree.pack(side="left", fill="both", expand=True)
+        lead_ysb.pack(side="right", fill="y")
+        lead_xsb.pack(side="bottom", fill="x")
+
+        self.dr_lead_tree.tag_configure("ok", foreground=GREEN)
+        self.dr_lead_tree.tag_configure("err", foreground=ORANGE)
+
+        # Detectar estado do navegador
+        self._dr_check_browser_status()
+
+    # ================================================================
+    # BMG DRAINER — Sub-abas (LOG / LEADS)
+    # ================================================================
+    def _dr_switch_subtab(self, tab_name):
+        """Alterna entre sub-abas LOG e LEADS no drainer."""
+        self.dr_subtab_log.pack_forget()
+        self.dr_subtab_leads.pack_forget()
+        self.dr_subtab_log_btn.configure(bg=BG3, fg=FG2)
+        self.dr_subtab_leads_btn.configure(bg=BG3, fg=FG2)
+
+        if tab_name == "log":
+            self.dr_subtab_log.pack(fill="both", expand=True, padx=8, pady=(2, 8))
+            self.dr_subtab_log_btn.configure(bg=ACCENT, fg="#000")
+        elif tab_name == "leads":
+            self.dr_subtab_leads.pack(fill="both", expand=True, padx=8, pady=(2, 8))
+            self.dr_subtab_leads_btn.configure(bg=PURPLE, fg="#fff")
+
+    # ================================================================
+    # BMG DRAINER — Verificar status do navegador
+    # ================================================================
+    def _dr_check_browser_status(self):
+        """Verifica se o Playwright context esta disponivel."""
+        if self._pw_context is not None:
+            self.dr_import_status.configure(
+                text="  Navegador ATIVO — clique para importar  ",
+                fg=GREEN)
+        else:
+            self.dr_import_status.configure(
+                text="  Navegador nao detectado (aguarde o login)  ",
+                fg=FG2)
+
+    # ================================================================
+    # BMG DRAINER — Importar Sessao do Playwright
+    # ================================================================
+    def _dr_import_session(self):
+        """Importa cookies do Playwright browser context para o Drainer engine."""
+        if self._pw_context is None:
+            messagebox.showwarning(
+                "Sessao",
+                "Navegador nao esta ativo!\n\n"
+                "Aguarde o navegador iniciar (aba LOGS)\n"
+                "ou faca login via HTTP abaixo.")
+            return
+
+        if not self._dr_show_terms():
+            return
+
+        self.dr_btn_import.configure(state="disabled")
+        self._dr_append_log("=== IMPORTANDO SESSAO DO NAVEGADOR ===", "IMPORT")
+        self._dr_append_log("Solicitando cookies do Playwright...", "INFO")
+
+        # Enviar comando via cmd_queue para agent thread extrair cookies
+        # Usamos um mecanismo de bridge: pedimos ao agent thread
+        # para fazer context.cookies() e colocar resultado numa variavel
+        self._pw_cookies_ready = False
+        self._pw_cookies_data = None
+
+        def _request_cookies():
+            """Pede cookies ao agent thread via cmd_queue."""
+            self.cmd_queue.put("__dr_get_cookies__")
+            # Esperar resposta (polling simples)
+            max_wait = 10  # segundos
+            waited = 0
+            while waited < max_wait:
+                if self._pw_cookies_ready:
+                    break
+                import time
+                time.sleep(0.2)
+                waited += 0.2
+
+            if not self._pw_cookies_ready or self._pw_cookies_data is None:
+                self._dr_log_callback("ERRO: Timeout ao obter cookies do navegador", "ERROR")
+                self._dr_status_callback("ERRO", "Timeout cookies")
+                try:
+                    self.root.after(0, lambda: self.dr_btn_import.configure(state="normal"))
+                except Exception:
+                    pass
+                return
+
+            cookies_list = self._pw_cookies_data
+            self._dr_log_callback(f"Recebidos {len(cookies_list)} cookies", "INFO")
+
+            # Criar/atualizar engine
+            try:
+                from modules.bmg_drainer import BMGDrainerEngine
+            except ImportError as e:
+                self._dr_log_callback(f"Erro ao importar drainer: {e}", "ERROR")
+                self._dr_status_callback("ERRO", str(e))
+                try:
+                    self.root.after(0, lambda: self.dr_btn_import.configure(state="normal"))
+                except Exception:
+                    pass
+                return
+
+            if self._drainer_engine is None:
+                self._drainer_engine = BMGDrainerEngine()
+                self._drainer_engine.log_callback = self._dr_log_callback
+                self._drainer_engine.lead_callback = self._dr_lead_callback
+                self._drainer_engine.status_callback = self._dr_status_callback
+
+            # Configurar callback de reimportacao
+            def _reimport():
+                """Re-importa cookies quando sessao expira."""
+                self._pw_cookies_ready = False
+                self._pw_cookies_data = None
+                self.cmd_queue.put("__dr_get_cookies__")
+                waited = 0
+                while waited < 10:
+                    if self._pw_cookies_ready:
+                        break
+                    import time
+                    time.sleep(0.2)
+                    waited += 0.2
+                if self._pw_cookies_ready and self._pw_cookies_data:
+                    return self._drainer_engine.import_cookies_from_playwright(
+                        self._pw_cookies_data, self.config.get("username", ""))
+                return False
+
+            self._drainer_engine._reimport_callback = _reimport
+
+            # Importar
+            username = self.config.get("username", "")
+            success = self._drainer_engine.import_cookies_from_playwright(
+                cookies_list, username)
+
+            try:
+                self.root.after(0, lambda: self.dr_btn_import.configure(state="normal"))
+                if success:
+                    self.root.after(0, lambda: self.dr_btn_start.configure(state="normal"))
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_request_cookies, daemon=True)
+        t.start()
+
+    # ================================================================
+    # BMG DRAINER — Receber cookies do agent thread
+    # ================================================================
+    def _dr_receive_cookies(self, cookies_list):
+        """Chamado pelo agent thread com os cookies do Playwright context."""
+        self._pw_cookies_data = cookies_list
+        self._pw_cookies_ready = True
+
+    # ================================================================
+    # BMG DRAINER — Multi-Login Management
+    # ================================================================
+    def _dr_refresh_logins_combo(self):
+        """Atualiza ComboBox com logins salvos."""
+        if self._login_manager is None:
+            self.dr_login_combo["values"] = []
+            return
+        logins = self._login_manager.get_all()
+        display = []
+        for l in logins:
+            nome = l.get("nome_dono", "?")
+            cpf = l.get("cpf", "?")
+            ultimo = l.get("ultimo_uso", "")
+            display.append(f"{nome} | {cpf} | {ultimo}")
+        self.dr_login_combo["values"] = display
+        if display:
+            self.dr_login_combo.current(0)
+
+    def _dr_on_login_selected(self, event=None):
+        """Quando seleciona um login salvo, preenche os campos."""
+        idx = self.dr_login_combo.current()
+        if idx < 0 or self._login_manager is None:
+            return
+        logins = self._login_manager.get_all()
+        if idx >= len(logins):
+            return
+        login = logins[idx]
+        # Preencher campos
+        self.dr_user.delete(0, "end")
+        self.dr_user.insert(0, login.get("cpf", ""))
+        self.dr_pass.delete(0, "end")
+        self.dr_pass.insert(0, login.get("senha", ""))
+        self.dr_owner_name.delete(0, "end")
+        self.dr_owner_name.insert(0, login.get("nome_dono", ""))
+
+    def _dr_save_login(self):
+        """Salva login atual no LoginManager."""
+        if self._login_manager is None:
+            messagebox.showwarning("Drainer", "LoginManager nao inicializado.")
+            return
+        nome = self.dr_owner_name.get().strip()
+        cpf = self.dr_user.get().strip()
+        senha = self.dr_pass.get().strip()
+        if not nome:
+            messagebox.showwarning("Drainer", "Informe o nome do proprietario.")
+            return
+        if not cpf:
+            messagebox.showwarning("Drainer", "Informe o CPF.")
+            return
+        if not senha:
+            messagebox.showwarning("Drainer", "Informe a senha.")
+            return
+        self._login_manager.add_login(nome, cpf, senha)
+        self._dr_refresh_logins_combo()
+        self._dr_append_log(f"Login salvo: {nome} ({cpf[:8]}***)", "SUCCESS")
+
+    def _dr_remove_login(self):
+        """Remove login selecionado."""
+        idx = self.dr_login_combo.current()
+        if idx < 0 or self._login_manager is None:
+            return
+        logins = self._login_manager.get_all()
+        if idx >= len(logins):
+            return
+        login = logins[idx]
+        cpf = login.get("cpf", "")
+        nome = login.get("nome_dono", "?")
+        if messagebox.askyesno("Remover Login", f"Remover login de {nome} ({cpf})?"):
+            self._login_manager.remove_login(cpf)
+            self._dr_refresh_logins_combo()
+            self._dr_append_log(f"Login removido: {nome}", "WARNING")
+
     # ================================================================
     # BMG DRAINER — Metodos auxiliares
     # ================================================================
-    def _dr_toggle_password(self):
-        """Alterna visibilidade da senha do drainer."""
-        self.dr_show_pw.set(not self.dr_show_pw.get())
-        self.dr_pass.configure(show="" if self.dr_show_pw.get() else "*")
-    
     def _dr_browse_output(self):
         """Seleciona pasta de destino dos arquivos."""
         d = filedialog.askdirectory(title="Selecione pasta para salvar leads")
         if d:
             self.dr_output_dir.delete(0, "end")
             self.dr_output_dir.insert(0, d)
-    
+
     def _dr_append_log(self, text, tag="INFO"):
         """Adiciona texto ao log do drainer."""
         self.dr_log_text.configure(state="normal")
@@ -999,13 +1378,15 @@ class MainWindow:
         self.dr_log_text.insert("end", f"[{ts}] {text}\n", tag)
         self.dr_log_text.see("end")
         self.dr_log_text.configure(state="disabled")
-    
+
     def _dr_log_callback(self, msg, level="INFO"):
-        """Callback do engine drainer → GUI (thread-safe via after)."""
+        """Callback do engine drainer -> GUI (thread-safe via after)."""
         def _do():
             tag = level.upper() if level.upper() in ("INFO", "WARNING", "ERROR", "SUCCESS") else "INFO"
             if "===" in msg:
                 tag = "HEADER"
+            elif "IMPORT" in msg.upper():
+                tag = "IMPORT"
             elif "OK" in msg or "sucesso" in msg.lower():
                 tag = "SUCCESS"
             self._dr_append_log(msg, tag)
@@ -1013,24 +1394,43 @@ class MainWindow:
             self.root.after(0, _do)
         except Exception:
             pass
-    
+
     def _dr_lead_callback(self, lead_dict):
         """Callback quando um lead e extraido (thread-safe)."""
         def _do():
             self._drainer_leads.append(lead_dict)
             self._drainer_lead_counter += 1
+            # Inserir na Treeview de leads
+            num = self._drainer_lead_counter
+            row_vals = (
+                str(num),
+                lead_dict.get("cpf", "-"),
+                lead_dict.get("nome", "-"),
+                lead_dict.get("telefones", "-"),
+                lead_dict.get("entidade_nome", "-"),
+                lead_dict.get("matricula", "-"),
+                lead_dict.get("beneficio_tipo", "-"),
+                lead_dict.get("uf_beneficio", "-"),
+                lead_dict.get("renda_bruta", "-"),
+                lead_dict.get("banco_origem_nome", "-"),
+                lead_dict.get("fila_origem", "-"),
+                lead_dict.get("capturado_em", "-"),
+            )
+            self.dr_lead_tree.insert("", "end", values=row_vals, tags=("ok",))
             # Atualizar stats
             if self._drainer_engine:
                 stats = self._drainer_engine.get_stats_summary()
                 self.dr_lbl_stats.configure(text=stats)
-            # Atualizar botao da tab
+            # Atualizar botao da tab e sub-tab
             self.tab_drainer_btn.configure(
                 text=f"  BMG DRAINER ({self._drainer_lead_counter})  ")
+            self.dr_subtab_leads_btn.configure(
+                text=f"  LEADS EXTRAIDOS ({self._drainer_lead_counter})  ")
         try:
             self.root.after(0, _do)
         except Exception:
             pass
-    
+
     def _dr_status_callback(self, status, detail=""):
         """Callback de status do drainer (thread-safe)."""
         def _do():
@@ -1039,19 +1439,17 @@ class MainWindow:
                 "PAUSADO": ORANGE, "PARADO": RED, "ERRO": RED,
                 "ERRO LOGIN": RED, "RENOVANDO": YELLOW,
                 "CONCLUIDO": ACCENT, "DESCONECTADO": "#555",
-                "BUSCANDO": YELLOW,
+                "BUSCANDO": YELLOW, "IMPORTANDO": PURPLE,
             }
             bg_color = color_map.get(status, "#555")
             self.dr_status.configure(text=f"  {status}  ", bg=bg_color)
             if status == "CONECTADO":
-                self.dr_btn_login.configure(state="disabled")
+                self.dr_btn_login_http.configure(state="disabled")
                 self.dr_btn_logout.configure(state="normal")
-                self.dr_btn_refresh.configure(state="normal")
                 self.dr_btn_start.configure(state="normal")
             elif status in ("DESCONECTADO", "ERRO LOGIN", "ERRO"):
-                self.dr_btn_login.configure(state="normal")
+                self.dr_btn_login_http.configure(state="normal")
                 self.dr_btn_logout.configure(state="disabled")
-                self.dr_btn_refresh.configure(state="disabled")
                 self.dr_btn_start.configure(state="disabled")
                 self.dr_btn_pause.configure(state="disabled")
                 self.dr_btn_stop.configure(state="disabled")
@@ -1069,12 +1467,11 @@ class MainWindow:
             self.root.after(0, _do)
         except Exception:
             pass
-    
+
     def _dr_show_terms(self) -> bool:
         """Mostra modal de termos de uso. Retorna True se aceito."""
         if self._drainer_accepted_terms:
             return True
-        
         terms_text = (
             "TERMOS DE USO — BMG Drainer\n\n"
             "Esta ferramenta automatiza o acesso ao sistema BMG.\n"
@@ -1085,35 +1482,29 @@ class MainWindow:
             "Ao prosseguir, voce declara ter autorizacao e\n"
             "responsabilidade legal pelo uso desta ferramenta."
         )
-        
         result = messagebox.askyesno(
             "Termos de Uso — BMG Drainer",
             terms_text + "\n\nVoce aceita os termos?",
-            icon="warning"
-        )
-        
+            icon="warning")
         if result:
             self._drainer_accepted_terms = True
         return result
-    
+
     def _dr_do_login(self):
-        """Executa login do drainer em thread separada."""
+        """Executa login HTTP do drainer em thread separada."""
         if not self._dr_show_terms():
             return
-        
         username = self.dr_user.get().strip()
         password = self.dr_pass.get().strip()
-        
         if not username:
-            messagebox.showwarning("Drainer", "Informe o usuario.")
+            messagebox.showwarning("Drainer", "Informe o CPF/usuario.")
             return
         if not password:
             messagebox.showwarning("Drainer", "Informe a senha.")
             return
-        
-        self.dr_btn_login.configure(state="disabled")
-        self._dr_append_log("Iniciando login...", "INFO")
-        
+        self.dr_btn_login_http.configure(state="disabled")
+        self._dr_append_log(f"Iniciando login HTTP para {username[:8]}***...", "INFO")
+
         def _login_thread():
             try:
                 from modules.bmg_drainer import BMGDrainerEngine
@@ -1121,67 +1512,69 @@ class MainWindow:
                 self._dr_log_callback(f"Erro ao importar drainer: {e}", "ERROR")
                 self._dr_status_callback("ERRO", str(e))
                 return
-            
             if self._drainer_engine is None:
                 self._drainer_engine = BMGDrainerEngine()
                 self._drainer_engine.log_callback = self._dr_log_callback
                 self._drainer_engine.lead_callback = self._dr_lead_callback
                 self._drainer_engine.status_callback = self._dr_status_callback
-            
             result = self._drainer_engine.login(username, password)
-            if not result:
+            if result:
+                # Atualizar ultimo uso no LoginManager
+                if self._login_manager:
+                    self._login_manager.update_ultimo_uso(username)
+            else:
                 try:
-                    self.root.after(0, lambda: self.dr_btn_login.configure(state="normal"))
+                    self.root.after(0, lambda: self.dr_btn_login_http.configure(state="normal"))
                 except Exception:
                     pass
-        
+
         t = threading.Thread(target=_login_thread, daemon=True)
         t.start()
-    
+
     def _dr_do_logout(self):
         """Desconecta do BMG."""
         if self._drainer_engine:
             self._drainer_engine.logout()
-        self.dr_btn_login.configure(state="normal")
+        self.dr_btn_login_http.configure(state="normal")
         self.dr_btn_logout.configure(state="disabled")
-        self.dr_btn_refresh.configure(state="disabled")
         self.dr_btn_start.configure(state="disabled")
         self._dr_append_log("Desconectado.", "WARNING")
-    
+        self._dr_status_callback("DESCONECTADO")
+
     def _dr_refresh_campanhas(self):
         """Busca lista de campanhas em thread."""
+        if not self._drainer_engine or not self._drainer_engine._logged_in:
+            messagebox.showwarning("Drainer",
+                                   "Conecte-se primeiro!\n\n"
+                                   "Use 'IMPORTAR SESSAO' (recomendado)\n"
+                                   "ou 'LOGAR HTTP' com credenciais.")
+            return
         self._dr_append_log("Buscando campanhas...", "INFO")
-        self.dr_btn_refresh.configure(state="disabled")
-        
+
         def _refresh_thread():
-            if not self._drainer_engine:
-                return
             campanhas = self._drainer_engine.get_campanhas()
             self.dr_campanhas_raw = campanhas
-            # Atualizar GUI na main thread
             try:
                 self.root.after(0, lambda: self._dr_populate_campanhas(campanhas))
             except Exception:
                 pass
-        
+
         t = threading.Thread(target=_refresh_thread, daemon=True)
         t.start()
-    
+
     def _dr_populate_campanhas(self, campanhas):
         """Popula lista de campanhas com checkboxes (main thread)."""
-        # Limpar antigos
         for widget in self.dr_camp_inner.winfo_children():
             widget.destroy()
         self.dr_campanhas_vars.clear()
-        
+
         if not campanhas:
             tk.Label(self.dr_camp_inner,
                      text="Nenhuma campanha encontrada (tente novamente)",
                      font=("Segoe UI", 9), fg=FG2, bg="#0a0d1a").pack(padx=10, pady=10)
             self.dr_lbl_camp_count.configure(text="0 campanhas")
-            self.dr_btn_refresh.configure(state="normal")
             return
-        
+
         for i, camp in enumerate(campanhas):
             var = tk.BooleanVar(value=False)
             tipo_desc = ""
@@ -1189,7 +1582,6 @@ class MainWindow:
                 tipo_desc = camp["tipo"].get("descricao", "")
             label = camp.get("label", f"Fila #{i+1}")
             text = f"[{i+1:03d}] {tipo_desc} > {label}"
-            
             cb = tk.Checkbutton(self.dr_camp_inner, text=text,
                                 variable=var, font=("Consolas", 9),
                                 fg=FG, bg="#0a0d1a", selectcolor=BG3,
@@ -1197,51 +1589,40 @@ class MainWindow:
                                 anchor="w")
             cb.pack(fill="x", padx=4, pady=1)
             self.dr_campanhas_vars.append((var, camp))
-        
+
         self.dr_lbl_camp_count.configure(text=f"{len(campanhas)} campanhas")
-        self.dr_btn_refresh.configure(state="normal")
         self._dr_append_log(f"{len(campanhas)} campanhas carregadas", "SUCCESS")
-    
+
     def _dr_select_all(self, select: bool):
         """Seleciona ou limpa todas as campanhas."""
         for var, _ in self.dr_campanhas_vars:
             var.set(select)
-    
+
     def _dr_start(self):
         """Inicia drenagem em thread separada."""
-        # Coletar filas selecionadas
         filas = [camp for var, camp in self.dr_campanhas_vars if var.get()]
         if not filas:
             messagebox.showwarning("Drainer", "Selecione pelo menos uma campanha.")
             return
-        
         if not self._drainer_engine or not self._drainer_engine._logged_in:
-            messagebox.showwarning("Drainer", "Faca login antes de iniciar.")
+            messagebox.showwarning("Drainer", "Conecte-se antes de iniciar.")
             return
-        
-        # Configurar engine
         try:
             self._drainer_engine.delay_min = float(self.dr_delay_min.get() or "3")
             self._drainer_engine.delay_max = float(self.dr_delay_max.get() or "8")
             self._drainer_engine.save_interval = int(self.dr_save_interval.get() or "50")
         except ValueError:
             pass
-        
         output_dir = self.dr_output_dir.get().strip()
         if output_dir:
             os.makedirs(output_dir, exist_ok=True)
             self._drainer_engine.output_dir = output_dir
-        
         self._dr_append_log(f"Iniciando drenagem de {len(filas)} fila(s)...", "HEADER")
-        
-        # Iniciar thread
         self._drainer_thread = threading.Thread(
             target=self._drainer_engine.drain_filas,
-            args=(filas,),
-            daemon=True
-        )
+            args=(filas,), daemon=True)
         self._drainer_thread.start()
-    
+
     def _dr_pause(self):
         """Pausa/retoma drenagem."""
         if not self._drainer_engine:
@@ -1252,27 +1633,24 @@ class MainWindow:
         else:
             self._drainer_engine.pause()
             self.dr_btn_pause.configure(text="  RETOMAR  ")
-    
+
     def _dr_stop(self):
         """Para drenagem."""
         if self._drainer_engine:
             self._drainer_engine.stop()
-    
+
     def _dr_export_manual(self):
         """Exporta leads do drainer manualmente."""
         if not self._drainer_leads:
             messagebox.showinfo("Drainer", "Nenhum lead para exportar.")
             return
-        
         fp = filedialog.asksaveasfilename(
             title="Salvar Leads",
             defaultextension=".xlsx",
             initialfile=f"BMG_Drainer_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-            filetypes=[("Excel", "*.xlsx"), ("CSV", "*.csv"), ("Todos", "*.*")]
-        )
+            filetypes=[("Excel", "*.xlsx"), ("CSV", "*.csv"), ("Todos", "*.*")])
         if not fp:
             return
-        
         if self._drainer_engine:
             if self._drainer_engine.export_manual(fp):
                 messagebox.showinfo("Exportar",
@@ -1281,7 +1659,7 @@ class MainWindow:
                 messagebox.showerror("Erro", "Falha ao exportar.")
         else:
             messagebox.showwarning("Drainer", "Engine nao inicializado.")
-    
+
     def _export_excel(self):
         """Exporta dados dos clientes para Excel (.xlsx)."""
         if not self._clients_data:
@@ -1803,6 +2181,11 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             
             main_window.running = True
             
+            # v7.1: COMPARTILHAR Playwright context com GUI (para BMG Drainer)
+            main_window._pw_context = context
+            main_window._pw_page = page
+            logger.info("[v7.1] Playwright context compartilhado com GUI (Drainer)")
+            
             logger.info("=" * 55)
             logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica (v7.1)...")
             logger.info("=" * 55)
@@ -1836,6 +2219,21 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                 if cmd == "quit":
                     logger.info("Encerrando agente...")
                     break
+                
+                # v7.1: DRAINER — Extrair cookies do Playwright context
+                if cmd == "__dr_get_cookies__":
+                    try:
+                        if context is not None:
+                            cookies = await context.cookies()
+                            logger.info(f"[Drainer] {len(cookies)} cookies extraidos do Playwright")
+                            main_window._dr_receive_cookies(cookies)
+                        else:
+                            logger.warning("[Drainer] Context nao disponivel para cookies")
+                            main_window._dr_receive_cookies([])
+                    except Exception as e:
+                        logger.error(f"[Drainer] Erro ao extrair cookies: {e}")
+                        main_window._dr_receive_cookies([])
+                    continue
                 
                 # Verificar se browser ainda esta vivo
                 if flow is None or browser is None or not browser.is_connected():
