@@ -3877,6 +3877,8 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                         { text: 'beneficio bloqueado', btn: ['OK', 'Fechar'] },
                         { text: 'operação não permitida', btn: ['OK', 'Fechar'] },
                         { text: 'operacao nao permitida', btn: ['OK', 'Fechar'] },
+                        { text: 'nenhum cliente encontrado', btn: ['OK', 'Fechar', 'Confirmar'] },
+                        { text: 'consumo de lead', btn: ['OK', 'Fechar', 'Confirmar'] },
                     ];
                     
                     let closed = 0;
@@ -7139,6 +7141,42 @@ Retorne JSON:
                 client_start = datetime.now()
                 result = await self.process_current_client()
                 
+                # (v7.2) DETECTAR BALDE VAZIO: popup "Nenhum cliente encontrado"
+                # Quando aparece, fecha popup e tenta re-selecionar balde
+                try:
+                    balde_vazio = await self.page.evaluate("""
+                        () => {
+                            const modals = document.querySelectorAll(
+                                '.modal.show, .modal.in, .modal[style*="display: block"], '
+                                + '[role="dialog"], .swal2-container, .bootbox.modal');
+                            for (const m of modals) {
+                                const txt = (m.innerText || '').toLowerCase();
+                                if (txt.includes('nenhum cliente encontrado') ||
+                                    txt.includes('consumo de lead')) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                    """)
+                except Exception:
+                    balde_vazio = False
+                
+                if balde_vazio:
+                    logger.warning("  >>> BALDE VAZIO detectado: 'Nenhum cliente encontrado'!")
+                    await self._close_bmg_known_popups()
+                    await asyncio.sleep(1)
+                    logger.info("  >>> Tentando re-selecionar balde apos balde vazio...")
+                    await self._take_screenshot("balde_vazio_detected")
+                    reselect_ok = await self.select_balde(nivel_1, nivel_2)
+                    if self.learning:
+                        self.learning.learn_error("balde_vazio", "client_loop",
+                                                  "reselect_balde", reselect_ok)
+                    if not reselect_ok:
+                        logger.error("  Balde vazio e re-selecao falhou — encerrando!")
+                        break
+                    continue  # Volta pro loop sem contar como cliente processado
+
                 # (v5.7) DETECTAR: sem cliente carregado = re-selecionar balde
                 if result.status == "no_client_loaded":
                     logger.warning("  >>> SEM CLIENTE CARREGADO — re-selecionando balde...")

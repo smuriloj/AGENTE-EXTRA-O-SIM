@@ -1,12 +1,22 @@
 """
 =============================================================================
-  EXTRATOR CNC v7.1 - Desktop GUI + Learning Engine + BMG Drainer
+  EXTRATOR CNC v7.2 - Plataforma Completa BMG (3 Modulos)
 =============================================================================
   - Tela 1: Login/credenciais
-  - Tela 2: Dashboard com TRES ABAS:
-    * LOGS: logs em tempo real do agente
-    * CLIENTES: tabela de clientes extraidos
-    * BMG DRAINER: drenagem de leads via HTTP (sem navegador)
+  - Tela 2: Dashboard com 3 MODULOS (abas por operacao):
+
+    MODULO 1 — A+C (Acionamento de Base + Simulacao):
+      * LOGS A+C: logs em tempo real do agente de acionamento
+      * CLIENTES A+C: tabela de clientes acionados/simulados
+
+    MODULO 2 — EXT (Extracao / Drainer):
+      * LOGS EXT: logs do drainer HTTP
+      * CLIENTES EXT: tabela de leads extraidos (Treeview 12 cols)
+
+    MODULO 3 — SIM (Simulacao Pura por CPF):
+      * LOGS SIM: logs da simulacao por CPF
+      * CLIENTES SIM: tabela de resultados da simulacao
+
   - Botoes: LOGIN, PULAR BIOMETRIA, SELECIONAR BALDE, PROCESSAR,
             FECHAR POPUPS, RECARREGAR, SESSAO COMPLETA
   - NUNCA fecha sozinho — sempre espera comando do usuario
@@ -208,7 +218,7 @@ class ConfigWindow:
         self.values = load_env_values()
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v7.1")
+        self.root.title("Extrator CNC v7.2")
         self.root.resizable(False, False)
         
         w, h = 560, 680
@@ -225,7 +235,7 @@ class ConfigWindow:
         hf.pack(fill="x", padx=24, pady=(20, 0))
         tk.Label(hf, text="EXTRATOR CNC", font=("Segoe UI", 22, "bold"),
                  fg=ACCENT, bg=BG).pack()
-        tk.Label(hf, text="Agente de Ativacao de Leads - Portal BMG",
+        tk.Label(hf, text="Plataforma BMG — A+C | Extracao | Simulacao",
                  font=("Segoe UI", 10), fg=FG2, bg=BG).pack()
         
         ttk.Separator(self.root).pack(fill="x", padx=24, pady=10)
@@ -394,11 +404,11 @@ class QueueLogHandler(logging.Handler):
 # =============================================================================
 class MainWindow:
     """
-    Dashboard v7.1 com:
+    Dashboard v7.2 com 3 MODULOS:
     - Top bar: titulo + status
     - Cards de metricas
     - PAINEL DE CONTROLE com botoes de acao
-    - TRES ABAS: Logs | Clientes | BMG Drainer
+    - 6 ABAS: LOGS A+C | CLIENTES A+C | LOGS EXT | CLIENTES EXT | LOGS SIM | CLIENTES SIM
     - Exportar Excel dos clientes
     - Modo AUTOMATICO por padrao (sessao completa ao iniciar)
     - Botoes sempre disponiveis para intervencao manual
@@ -415,7 +425,7 @@ class MainWindow:
         self._clients_data = []  # Lista de dicts com dados dos clientes
         self._client_counter = 0  # Contador real de clientes
         
-        # BMG Drainer
+        # BMG Drainer (Modulo EXT)
         self._drainer_engine = None
         self._drainer_thread = None
         self._drainer_leads = []
@@ -425,8 +435,16 @@ class MainWindow:
         self._pw_page = None     # Playwright page
         self._login_manager = None  # Sera inicializado em _build_drainer_tab
         
+        # CPF Simulator (Modulo SIM)
+        self._sim_engine = None
+        self._sim_thread = None
+        self._sim_leads = []
+        self._sim_lead_counter = 0
+        self._sim_cpf_list = []  # Lista de CPFs a processar
+        self._sim_running = False
+        
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v7.1")
+        self.root.title("Extrator CNC v7.2")
         
         w, h = 1100, 750
         sx = (self.root.winfo_screenwidth() - w) // 2
@@ -450,9 +468,9 @@ class MainWindow:
         
         tl = tk.Frame(top, bg=BG2)
         tl.pack(side="left", padx=16, pady=8)
-        tk.Label(tl, text="EXTRATOR CNC", font=("Segoe UI", 16, "bold"),
+        tk.Label(tl, text="EXTRATOR CNC v7.2", font=("Segoe UI", 16, "bold"),
                  fg=ACCENT, bg=BG2).pack(anchor="w")
-        tk.Label(tl, text=f"Portal BMG | {config['balde_nivel_1']} > {config['balde_nivel_2']}",
+        tk.Label(tl, text=f"A+C | EXT | SIM — {config['balde_nivel_1']} > {config['balde_nivel_2']}",
                  font=("Segoe UI", 9), fg=FG2, bg=BG2).pack(anchor="w")
         
         tr = tk.Frame(top, bg=BG2)
@@ -531,37 +549,76 @@ class MainWindow:
                                         wraplength=176, justify="left")
         self.lbl_cmd_status.pack(anchor="w", padx=12)
         
-        # --- ABAS: LOGS + CLIENTES (direita) ---
+        # --- ABAS: 3 MODULOS (direita) ---
         right_frame = tk.Frame(center, bg=BG)
         right_frame.pack(side="right", fill="both", expand=True)
         
-        # Tab buttons
+        # Tab buttons — 3 modulos com cores distintas
         tab_bar = tk.Frame(right_frame, bg=BG)
         tab_bar.pack(fill="x")
         
-        self.tab_logs_btn = tk.Button(tab_bar, text="  LOGS  ", font=("Segoe UI", 9, "bold"),
-                                       bg=ACCENT, fg="#000", relief="flat", cursor="hand2",
-                                       command=lambda: self._switch_tab("logs"))
-        self.tab_logs_btn.pack(side="left", padx=(0, 2))
+        # MODULO 1: A+C (Acionamento + Simulacao) — ACCENT
+        self.tab_ac_logs_btn = tk.Button(
+            tab_bar, text="  LOGS A+C  ", font=("Segoe UI", 8, "bold"),
+            bg=ACCENT, fg="#000", relief="flat", cursor="hand2",
+            command=lambda: self._switch_tab("ac_logs"))
+        self.tab_ac_logs_btn.pack(side="left", padx=(0, 1))
         
-        self.tab_clients_btn = tk.Button(tab_bar, text="  CLIENTES (0)  ",
-                                          font=("Segoe UI", 9, "bold"),
-                                          bg=BG3, fg=FG2, relief="flat", cursor="hand2",
-                                          command=lambda: self._switch_tab("clients"))
-        self.tab_clients_btn.pack(side="left")
+        self.tab_ac_clients_btn = tk.Button(
+            tab_bar, text="  CLIENTES A+C (0)  ", font=("Segoe UI", 8, "bold"),
+            bg=BG3, fg=FG2, relief="flat", cursor="hand2",
+            command=lambda: self._switch_tab("ac_clients"))
+        self.tab_ac_clients_btn.pack(side="left", padx=(0, 3))
         
-        self.tab_drainer_btn = tk.Button(tab_bar, text="  BMG DRAINER  ",
-                                          font=("Segoe UI", 9, "bold"),
-                                          bg=BG3, fg=FG2, relief="flat", cursor="hand2",
-                                          command=lambda: self._switch_tab("drainer"))
-        self.tab_drainer_btn.pack(side="left", padx=(2, 0))
+        # Separador visual
+        tk.Frame(tab_bar, bg="#3a3f5a", width=2).pack(side="left", fill="y", padx=1, pady=2)
         
-        # Tab: LOGS
-        self.tab_logs = tk.Frame(right_frame, bg=BG)
-        self.tab_logs.pack(fill="both", expand=True, pady=(4, 0))
+        # MODULO 2: EXT (Extracao / Drainer) — PURPLE
+        self.tab_ext_logs_btn = tk.Button(
+            tab_bar, text="  LOGS EXT  ", font=("Segoe UI", 8, "bold"),
+            bg=BG3, fg=FG2, relief="flat", cursor="hand2",
+            command=lambda: self._switch_tab("ext_logs"))
+        self.tab_ext_logs_btn.pack(side="left", padx=(0, 1))
+        
+        self.tab_ext_clients_btn = tk.Button(
+            tab_bar, text="  CLIENTES EXT (0)  ", font=("Segoe UI", 8, "bold"),
+            bg=BG3, fg=FG2, relief="flat", cursor="hand2",
+            command=lambda: self._switch_tab("ext_clients"))
+        self.tab_ext_clients_btn.pack(side="left", padx=(0, 3))
+        
+        # Separador visual
+        tk.Frame(tab_bar, bg="#3a3f5a", width=2).pack(side="left", fill="y", padx=1, pady=2)
+        
+        # MODULO 3: SIM (Simulacao por CPF) — GREEN
+        self.tab_sim_logs_btn = tk.Button(
+            tab_bar, text="  LOGS SIM  ", font=("Segoe UI", 8, "bold"),
+            bg=BG3, fg=FG2, relief="flat", cursor="hand2",
+            command=lambda: self._switch_tab("sim_logs"))
+        self.tab_sim_logs_btn.pack(side="left", padx=(0, 1))
+        
+        self.tab_sim_clients_btn = tk.Button(
+            tab_bar, text="  CLIENTES SIM (0)  ", font=("Segoe UI", 8, "bold"),
+            bg=BG3, fg=FG2, relief="flat", cursor="hand2",
+            command=lambda: self._switch_tab("sim_clients"))
+        self.tab_sim_clients_btn.pack(side="left")
+        
+        # Style for dark theme (compartilhado)
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("Treeview", background="#0a0d1a", foreground=FG,
+                        fieldbackground="#0a0d1a", font=("Consolas", 9))
+        style.configure("Treeview.Heading", background=BG3, foreground=ACCENT,
+                        font=("Segoe UI", 9, "bold"))
+        style.map("Treeview", background=[("selected", "#2a3050")])
+        
+        # ============================================================
+        # MODULO 1: A+C — LOGS
+        # ============================================================
+        self.tab_ac_logs = tk.Frame(right_frame, bg=BG)
+        self.tab_ac_logs.pack(fill="both", expand=True, pady=(4, 0))
         
         self.log_text = scrolledtext.ScrolledText(
-            self.tab_logs, font=("Consolas", 9), bg="#0a0d1a", fg="#70789a",
+            self.tab_ac_logs, font=("Consolas", 9), bg="#0a0d1a", fg="#70789a",
             insertbackground=FG, relief="flat", highlightthickness=1,
             highlightbackground="#252b4a", wrap="word", state="disabled"
         )
@@ -575,13 +632,14 @@ class MainWindow:
         self.log_text.tag_configure("PHASE", foreground=ACCENT, font=("Consolas", 10, "bold"))
         self.log_text.tag_configure("CMD", foreground="#e040fb", font=("Consolas", 9, "bold"))
         
-        # Tab: CLIENTES (hidden initially)
-        self.tab_clients = tk.Frame(right_frame, bg=BG)
+        # ============================================================
+        # MODULO 1: A+C — CLIENTES
+        # ============================================================
+        self.tab_ac_clients = tk.Frame(right_frame, bg=BG)
         
-        # Treeview (tabela) para clientes
         cols = ("num", "cpf", "nome", "status", "produtos", "valores")
-        self.client_tree = ttk.Treeview(self.tab_clients, columns=cols, show="headings",
-                                         height=20)
+        self.client_tree = ttk.Treeview(self.tab_ac_clients, columns=cols,
+                                         show="headings", height=20)
         self.client_tree.heading("num", text="#")
         self.client_tree.heading("cpf", text="CPF")
         self.client_tree.heading("nome", text="Nome")
@@ -596,24 +654,25 @@ class MainWindow:
         self.client_tree.column("produtos", width=200)
         self.client_tree.column("valores", width=200)
         
-        # Style for dark theme
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("Treeview", background="#0a0d1a", foreground=FG,
-                        fieldbackground="#0a0d1a", font=("Consolas", 9))
-        style.configure("Treeview.Heading", background=BG3, foreground=ACCENT,
-                        font=("Segoe UI", 9, "bold"))
-        style.map("Treeview", background=[("selected", "#2a3050")])
-        
-        scrollbar = ttk.Scrollbar(self.tab_clients, orient="vertical",
-                                   command=self.client_tree.yview)
-        self.client_tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar_ac = ttk.Scrollbar(self.tab_ac_clients, orient="vertical",
+                                      command=self.client_tree.yview)
+        self.client_tree.configure(yscrollcommand=scrollbar_ac.set)
         self.client_tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
+        scrollbar_ac.pack(side="right", fill="y")
         
-        # Tab: BMG DRAINER (hidden initially)
-        self.tab_drainer = tk.Frame(right_frame, bg=BG)
+        # ============================================================
+        # MODULO 2: EXT — LOGS + CLIENTES (Drainer tab)
+        # ============================================================
+        self.tab_ext_logs = tk.Frame(right_frame, bg=BG)
+        self.tab_ext_clients = tk.Frame(right_frame, bg=BG)
         self._build_drainer_tab()
+        
+        # ============================================================
+        # MODULO 3: SIM — LOGS + CLIENTES
+        # ============================================================
+        self.tab_sim_logs = tk.Frame(right_frame, bg=BG)
+        self.tab_sim_clients = tk.Frame(right_frame, bg=BG)
+        self._build_sim_tab()
         
         # ====== BOTTOM BAR ======
         bot = tk.Frame(self.root, bg=BG2, height=50)
@@ -657,24 +716,37 @@ class MainWindow:
     # ---- METODOS DE ABA (TAB) ----
     
     def _switch_tab(self, tab_name):
-        """Alterna entre abas LOGS, CLIENTES e DRAINER."""
-        # Esconder todas
-        for frame in (self.tab_logs, self.tab_clients, self.tab_drainer):
+        """Alterna entre as 6 abas dos 3 modulos."""
+        # Esconder todas as 6 abas
+        for frame in (self.tab_ac_logs, self.tab_ac_clients,
+                      self.tab_ext_logs, self.tab_ext_clients,
+                      self.tab_sim_logs, self.tab_sim_clients):
             frame.pack_forget()
         # Reset cores de todos os botoes
-        for btn in (self.tab_logs_btn, self.tab_clients_btn, self.tab_drainer_btn):
+        for btn in (self.tab_ac_logs_btn, self.tab_ac_clients_btn,
+                    self.tab_ext_logs_btn, self.tab_ext_clients_btn,
+                    self.tab_sim_logs_btn, self.tab_sim_clients_btn):
             btn.configure(bg=BG3, fg=FG2)
         
         # Mostrar a selecionada
-        if tab_name == "logs":
-            self.tab_logs.pack(fill="both", expand=True, pady=(4, 0))
-            self.tab_logs_btn.configure(bg=ACCENT, fg="#000")
-        elif tab_name == "clients":
-            self.tab_clients.pack(fill="both", expand=True, pady=(4, 0))
-            self.tab_clients_btn.configure(bg=ACCENT, fg="#000")
-        elif tab_name == "drainer":
-            self.tab_drainer.pack(fill="both", expand=True, pady=(4, 0))
-            self.tab_drainer_btn.configure(bg=PURPLE, fg="#fff")
+        if tab_name == "ac_logs":
+            self.tab_ac_logs.pack(fill="both", expand=True, pady=(4, 0))
+            self.tab_ac_logs_btn.configure(bg=ACCENT, fg="#000")
+        elif tab_name == "ac_clients":
+            self.tab_ac_clients.pack(fill="both", expand=True, pady=(4, 0))
+            self.tab_ac_clients_btn.configure(bg=ACCENT, fg="#000")
+        elif tab_name == "ext_logs":
+            self.tab_ext_logs.pack(fill="both", expand=True, pady=(4, 0))
+            self.tab_ext_logs_btn.configure(bg=PURPLE, fg="#fff")
+        elif tab_name == "ext_clients":
+            self.tab_ext_clients.pack(fill="both", expand=True, pady=(4, 0))
+            self.tab_ext_clients_btn.configure(bg=PURPLE, fg="#fff")
+        elif tab_name == "sim_logs":
+            self.tab_sim_logs.pack(fill="both", expand=True, pady=(4, 0))
+            self.tab_sim_logs_btn.configure(bg=GREEN, fg="#000")
+        elif tab_name == "sim_clients":
+            self.tab_sim_clients.pack(fill="both", expand=True, pady=(4, 0))
+            self.tab_sim_clients_btn.configure(bg=GREEN, fg="#000")
     
     def _add_client_row(self, data):
         """Adiciona linha na tabela de clientes e na lista interna.
@@ -728,21 +800,19 @@ class MainWindow:
         
         # Atualizar card CLIENTE e botao da aba
         self.card_cliente.configure(text=str(self._client_counter))
-        self.tab_clients_btn.configure(text=f"  CLIENTES ({self._client_counter})  ")
+        self.tab_ac_clients_btn.configure(text=f"  CLIENTES A+C ({self._client_counter})  ")
     
     # ================================================================
     # BMG DRAINER v2.0 — Construir aba completa
     # ================================================================
     def _build_drainer_tab(self):
-        """Constroi toda a interface da aba BMG Drainer v2.0.
+        """Constroi interface do Modulo EXT (Drainer v2.0).
         
-        Inclui:
-        - Importacao de sessao do Playwright (PREFERENCIAL)
-        - Multi-login com persistencia (LoginManager)
-        - Sub-abas: LOG + LEADS (Treeview)
-        - Controles de drenagem
+        SPLIT em 2 abas:
+        - tab_ext_logs: controles de sessao/login, campanhas, config, log de drenagem
+        - tab_ext_clients: Treeview com leads extraidos
         """
-        parent = self.tab_drainer
+        parent = self.tab_ext_logs
 
         # Inicializar LoginManager
         data_dir = str(BASE_DIR / "data")
@@ -1058,34 +1128,13 @@ class MainWindow:
         self.dr_lbl_stats.pack(fill="x", padx=8, pady=(2, 4))
 
         # ============================================================
-        # SECAO 4: SUB-ABAS — LOG + LEADS
+        # SECAO 4: LOG DE DRENAGEM (dentro de tab_ext_logs)
         # ============================================================
-        subtab_bar = tk.Frame(parent, bg=BG2)
-        subtab_bar.pack(fill="x", padx=8, pady=(0, 0))
-
-        self.dr_subtab_log_btn = tk.Button(
-            subtab_bar, text="  LOG DRENAGEM  ",
-            font=("Segoe UI", 9, "bold"), bg=ACCENT, fg="#000",
-            relief="flat", cursor="hand2",
-            command=lambda: self._dr_switch_subtab("log"))
-        self.dr_subtab_log_btn.pack(side="left", padx=(0, 2))
-
-        self.dr_subtab_leads_btn = tk.Button(
-            subtab_bar, text="  LEADS EXTRAIDOS (0)  ",
-            font=("Segoe UI", 9, "bold"), bg=BG3, fg=FG2,
-            relief="flat", cursor="hand2",
-            command=lambda: self._dr_switch_subtab("leads"))
-        self.dr_subtab_leads_btn.pack(side="left")
-
-        # --- Sub-frame LOG ---
-        self.dr_subtab_log = tk.Frame(parent, bg=BG)
-        self.dr_subtab_log.pack(fill="both", expand=True, padx=8, pady=(2, 8))
-
         self.dr_log_text = scrolledtext.ScrolledText(
-            self.dr_subtab_log, font=("Consolas", 9), bg="#0a0d1a", fg="#70789a",
+            parent, font=("Consolas", 9), bg="#0a0d1a", fg="#70789a",
             insertbackground=FG, relief="flat", highlightthickness=0,
-            wrap="word", state="disabled", height=12)
-        self.dr_log_text.pack(fill="both", expand=True, padx=2, pady=2)
+            wrap="word", state="disabled", height=8)
+        self.dr_log_text.pack(fill="both", expand=True, padx=8, pady=(2, 8))
 
         self.dr_log_text.tag_configure("INFO", foreground="#70a0d0")
         self.dr_log_text.tag_configure("WARNING", foreground=ORANGE)
@@ -1096,17 +1145,18 @@ class MainWindow:
         self.dr_log_text.tag_configure("IMPORT", foreground=PURPLE,
                                         font=("Consolas", 9, "bold"))
 
-        # --- Sub-frame LEADS (Treeview) ---
-        self.dr_subtab_leads = tk.Frame(parent, bg=BG)
-        # NAO faz pack aqui — fica oculta inicialmente
+        # ============================================================
+        # SECAO 5: LEADS TREEVIEW (dentro de tab_ext_clients)
+        # ============================================================
+        leads_parent = self.tab_ext_clients
 
         # Treeview com colunas do lead
         lead_cols = ("num", "cpf", "nome", "telefones", "entidade",
                      "matricula", "beneficio", "uf", "renda_bruta",
                      "banco_origem", "fila_origem", "capturado_em")
         self.dr_lead_tree = ttk.Treeview(
-            self.dr_subtab_leads, columns=lead_cols,
-            show="headings", height=15)
+            leads_parent, columns=lead_cols,
+            show="headings", height=20)
 
         col_config = {
             "num": ("#", 40),
@@ -1128,16 +1178,16 @@ class MainWindow:
             self.dr_lead_tree.column(col_id, width=width, minwidth=30)
 
         # Scrollbars
-        lead_ysb = ttk.Scrollbar(self.dr_subtab_leads, orient="vertical",
+        lead_ysb = ttk.Scrollbar(leads_parent, orient="vertical",
                                   command=self.dr_lead_tree.yview)
-        lead_xsb = ttk.Scrollbar(self.dr_subtab_leads, orient="horizontal",
+        lead_xsb = ttk.Scrollbar(leads_parent, orient="horizontal",
                                   command=self.dr_lead_tree.xview)
         self.dr_lead_tree.configure(yscrollcommand=lead_ysb.set,
                                      xscrollcommand=lead_xsb.set)
 
+        lead_xsb.pack(side="bottom", fill="x")
         self.dr_lead_tree.pack(side="left", fill="both", expand=True)
         lead_ysb.pack(side="right", fill="y")
-        lead_xsb.pack(side="bottom", fill="x")
 
         self.dr_lead_tree.tag_configure("ok", foreground=GREEN)
         self.dr_lead_tree.tag_configure("err", foreground=ORANGE)
@@ -1146,21 +1196,446 @@ class MainWindow:
         self._dr_check_browser_status()
 
     # ================================================================
-    # BMG DRAINER — Sub-abas (LOG / LEADS)
+    # MODULO SIM — Construir abas
     # ================================================================
-    def _dr_switch_subtab(self, tab_name):
-        """Alterna entre sub-abas LOG e LEADS no drainer."""
-        self.dr_subtab_log.pack_forget()
-        self.dr_subtab_leads.pack_forget()
-        self.dr_subtab_log_btn.configure(bg=BG3, fg=FG2)
-        self.dr_subtab_leads_btn.configure(bg=BG3, fg=FG2)
+    def _build_sim_tab(self):
+        """Constroi interface do Modulo SIM (Simulacao Pura por CPF).
+        
+        SPLIT em 2 abas:
+        - tab_sim_logs: input de CPFs, controles, log de simulacao
+        - tab_sim_clients: Treeview com resultados da simulacao
+        """
+        parent = self.tab_sim_logs
 
-        if tab_name == "log":
-            self.dr_subtab_log.pack(fill="both", expand=True, padx=8, pady=(2, 8))
-            self.dr_subtab_log_btn.configure(bg=ACCENT, fg="#000")
-        elif tab_name == "leads":
-            self.dr_subtab_leads.pack(fill="both", expand=True, padx=8, pady=(2, 8))
-            self.dr_subtab_leads_btn.configure(bg=PURPLE, fg="#fff")
+        # ============================================================
+        # SECAO 1: INPUT DE CPFs
+        # ============================================================
+        sec_input = tk.LabelFrame(parent, text=" CPFs PARA SIMULAR ",
+                                    font=("Segoe UI", 10, "bold"),
+                                    fg=GREEN, bg=BG, labelanchor="nw",
+                                    bd=1, relief="groove",
+                                    highlightbackground="#3a3f5a")
+        sec_input.pack(fill="x", padx=8, pady=(8, 4))
+
+        # Instrucao
+        tk.Label(sec_input,
+                 text="Digite CPFs (um por linha, ou separados por virgula/ponto-virgula):",
+                 font=("Segoe UI", 8), fg=FG2, bg=BG).pack(anchor="w", padx=8, pady=(4, 2))
+
+        # Text area para CPFs manuais
+        self.sim_cpf_text = scrolledtext.ScrolledText(
+            sec_input, font=("Consolas", 10), bg="#0a0d1a", fg=FG,
+            insertbackground=FG, relief="flat", highlightthickness=1,
+            highlightcolor=GREEN, highlightbackground="#3a3f5a",
+            wrap="word", height=4)
+        self.sim_cpf_text.pack(fill="x", padx=8, pady=(0, 4))
+
+        # Botoes de input
+        row_input_btns = tk.Frame(sec_input, bg=BG)
+        row_input_btns.pack(fill="x", padx=8, pady=(0, 6))
+
+        self.sim_btn_upload = tk.Button(
+            row_input_btns, text="  UPLOAD PLANILHA (xlsx/csv)  ",
+            font=("Segoe UI", 9, "bold"), bg=PURPLE, fg="#fff",
+            relief="flat", cursor="hand2",
+            command=self._sim_upload_file)
+        self.sim_btn_upload.pack(side="left", ipady=3)
+
+        self.sim_btn_parse = tk.Button(
+            row_input_btns, text="  CARREGAR CPFs  ",
+            font=("Segoe UI", 9, "bold"), bg=CYAN, fg="#000",
+            relief="flat", cursor="hand2",
+            command=self._sim_parse_cpfs)
+        self.sim_btn_parse.pack(side="left", padx=(6, 0), ipady=3)
+
+        self.sim_btn_clear = tk.Button(
+            row_input_btns, text="  LIMPAR  ",
+            font=("Segoe UI", 8), bg=BG3, fg=FG,
+            relief="flat", cursor="hand2",
+            command=self._sim_clear_cpfs)
+        self.sim_btn_clear.pack(side="left", padx=(6, 0), ipady=3)
+
+        self.sim_lbl_cpf_count = tk.Label(
+            row_input_btns, text="0 CPFs carregados",
+            font=("Segoe UI", 9, "bold"), fg=FG2, bg=BG)
+        self.sim_lbl_cpf_count.pack(side="right")
+
+        # ============================================================
+        # SECAO 2: CONFIGURACAO + CONTROLES
+        # ============================================================
+        sec_ctrl = tk.Frame(parent, bg=BG)
+        sec_ctrl.pack(fill="x", padx=8, pady=4)
+
+        row_cfg = tk.Frame(sec_ctrl, bg=BG)
+        row_cfg.pack(fill="x", pady=(0, 3))
+
+        tk.Label(row_cfg, text="Delay entre CPFs (s):",
+                 font=("Segoe UI", 9), fg=FG, bg=BG).pack(side="left")
+        self.sim_delay = tk.Entry(
+            row_cfg, font=("Consolas", 10), bg=BG3, fg=FG,
+            insertbackground=FG, relief="flat", width=5,
+            highlightthickness=1, highlightcolor=GREEN,
+            highlightbackground="#3a3f5a")
+        self.sim_delay.insert(0, "3")
+        self.sim_delay.pack(side="left", ipady=2, padx=(3, 12))
+
+        tk.Label(row_cfg, text="Pasta destino:", font=("Segoe UI", 9),
+                 fg=FG, bg=BG).pack(side="left")
+        self.sim_output_dir = tk.Entry(
+            row_cfg, font=("Consolas", 9), bg=BG3, fg=FG,
+            insertbackground=FG, relief="flat",
+            highlightthickness=1, highlightcolor=GREEN,
+            highlightbackground="#3a3f5a")
+        default_sim_output = str(Path.home() / "Desktop" / "BMG_Simulacao")
+        self.sim_output_dir.insert(0, default_sim_output)
+        self.sim_output_dir.pack(side="left", fill="x", expand=True, ipady=2, padx=(3, 3))
+        tk.Button(row_cfg, text="...", font=("Segoe UI", 9, "bold"), bg="#3a3f5a",
+                  fg=FG, relief="flat", width=4, cursor="hand2",
+                  command=self._sim_browse_output).pack(side="right")
+
+        # Botoes de controle
+        row_ctrl = tk.Frame(sec_ctrl, bg=BG)
+        row_ctrl.pack(fill="x", pady=(4, 0))
+
+        self.sim_btn_start = tk.Button(
+            row_ctrl, text="  INICIAR SIMULACAO  ",
+            font=("Segoe UI", 10, "bold"), bg=GREEN, fg="#fff",
+            relief="flat", cursor="hand2",
+            command=self._sim_start)
+        self.sim_btn_start.pack(side="left", ipady=3)
+
+        self.sim_btn_pause = tk.Button(
+            row_ctrl, text="  PAUSAR  ",
+            font=("Segoe UI", 9, "bold"), bg=ORANGE, fg="#fff",
+            relief="flat", cursor="hand2", state="disabled",
+            command=self._sim_pause)
+        self.sim_btn_pause.pack(side="left", padx=(6, 0), ipady=3)
+
+        self.sim_btn_stop = tk.Button(
+            row_ctrl, text="  PARAR  ",
+            font=("Segoe UI", 9, "bold"), bg=RED, fg="#fff",
+            relief="flat", cursor="hand2", state="disabled",
+            command=self._sim_stop)
+        self.sim_btn_stop.pack(side="left", padx=(6, 0), ipady=3)
+
+        self.sim_btn_export = tk.Button(
+            row_ctrl, text="  EXPORTAR XLSX  ",
+            font=("Segoe UI", 9, "bold"), bg="#ff6f00", fg="#fff",
+            relief="flat", cursor="hand2",
+            command=self._sim_export)
+        self.sim_btn_export.pack(side="right", ipady=3)
+
+        # Stats label
+        self.sim_lbl_stats = tk.Label(
+            parent, text="CPFs: 0/0 | OK: 0 | Erros: 0",
+            font=("Consolas", 9), fg=FG2, bg=BG)
+        self.sim_lbl_stats.pack(fill="x", padx=8, pady=(2, 4))
+
+        # ============================================================
+        # SECAO 3: LOG DE SIMULACAO
+        # ============================================================
+        self.sim_log_text = scrolledtext.ScrolledText(
+            parent, font=("Consolas", 9), bg="#0a0d1a", fg="#70789a",
+            insertbackground=FG, relief="flat", highlightthickness=0,
+            wrap="word", state="disabled", height=6)
+        self.sim_log_text.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        self.sim_log_text.tag_configure("INFO", foreground="#70a0d0")
+        self.sim_log_text.tag_configure("WARNING", foreground=ORANGE)
+        self.sim_log_text.tag_configure("ERROR", foreground=RED)
+        self.sim_log_text.tag_configure("SUCCESS", foreground=GREEN)
+        self.sim_log_text.tag_configure("HEADER", foreground=GREEN,
+                                         font=("Consolas", 9, "bold"))
+
+        # ============================================================
+        # SECAO 4: TREEVIEW DE RESULTADOS (tab_sim_clients)
+        # ============================================================
+        sim_client_parent = self.tab_sim_clients
+
+        sim_cols = ("num", "cpf", "nome", "status", "produtos", "valores",
+                    "banco_destino", "uf_beneficio", "renda_bruta",
+                    "erro_detalhe", "tempo_segundos", "simulado_em")
+        self.sim_result_tree = ttk.Treeview(
+            sim_client_parent, columns=sim_cols,
+            show="headings", height=20)
+
+        sim_col_config = {
+            "num": ("#", 40),
+            "cpf": ("CPF", 120),
+            "nome": ("Nome", 180),
+            "status": ("Status", 80),
+            "produtos": ("Produtos", 200),
+            "valores": ("Valores", 150),
+            "banco_destino": ("Banco Dest.", 80),
+            "uf_beneficio": ("UF", 40),
+            "renda_bruta": ("Renda Bruta", 90),
+            "erro_detalhe": ("Erro", 150),
+            "tempo_segundos": ("Tempo(s)", 60),
+            "simulado_em": ("Simulado Em", 130),
+        }
+
+        for col_id, (heading, width) in sim_col_config.items():
+            self.sim_result_tree.heading(col_id, text=heading)
+            self.sim_result_tree.column(col_id, width=width, minwidth=30)
+
+        sim_ysb = ttk.Scrollbar(sim_client_parent, orient="vertical",
+                                 command=self.sim_result_tree.yview)
+        sim_xsb = ttk.Scrollbar(sim_client_parent, orient="horizontal",
+                                 command=self.sim_result_tree.xview)
+        self.sim_result_tree.configure(yscrollcommand=sim_ysb.set,
+                                        xscrollcommand=sim_xsb.set)
+
+        sim_xsb.pack(side="bottom", fill="x")
+        self.sim_result_tree.pack(side="left", fill="both", expand=True)
+        sim_ysb.pack(side="right", fill="y")
+
+        self.sim_result_tree.tag_configure("ok", foreground=GREEN)
+        self.sim_result_tree.tag_configure("err", foreground=ORANGE)
+        self.sim_result_tree.tag_configure("skip", foreground=FG2)
+
+    # ================================================================
+    # MODULO SIM — Metodos auxiliares de GUI
+    # ================================================================
+    def _sim_append_log(self, text, tag="INFO"):
+        """Adiciona texto ao log do simulador."""
+        self.sim_log_text.configure(state="normal")
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.sim_log_text.insert("end", f"[{ts}] {text}\n", tag)
+        self.sim_log_text.see("end")
+        self.sim_log_text.configure(state="disabled")
+
+    def _sim_log_callback(self, msg, level="INFO"):
+        """Callback do engine simulador -> GUI (thread-safe via after)."""
+        def _do():
+            tag = level.upper() if level.upper() in ("INFO", "WARNING", "ERROR", "SUCCESS") else "INFO"
+            if "===" in msg:
+                tag = "HEADER"
+            elif "OK" in msg or "sucesso" in msg.lower():
+                tag = "SUCCESS"
+            self._sim_append_log(msg, tag)
+        try:
+            self.root.after(0, _do)
+        except Exception:
+            pass
+
+    def _sim_result_callback(self, result_dict):
+        """Callback quando um CPF e simulado (thread-safe)."""
+        def _do():
+            self._sim_leads.append(result_dict)
+            self._sim_lead_counter += 1
+            num = self._sim_lead_counter
+            status = result_dict.get("status", "-")
+            row_vals = (
+                str(num),
+                result_dict.get("cpf", "-"),
+                result_dict.get("nome", "-"),
+                status,
+                result_dict.get("produtos", "-"),
+                result_dict.get("valores", "-"),
+                result_dict.get("banco_destino", "-"),
+                result_dict.get("uf_beneficio", "-"),
+                result_dict.get("renda_bruta", "-"),
+                result_dict.get("erro_detalhe", "-"),
+                str(result_dict.get("tempo_segundos", "-")),
+                result_dict.get("simulado_em", "-"),
+            )
+            tag = "ok" if status in ("sucesso", "simulated", "success") else (
+                "skip" if status == "pulado" else "err")
+            self.sim_result_tree.insert("", "end", values=row_vals, tags=(tag,))
+            # Atualizar stats label
+            if self._sim_engine:
+                self.sim_lbl_stats.configure(text=self._sim_engine.get_stats_summary())
+            # Atualizar botao da tab
+            self.tab_sim_clients_btn.configure(
+                text=f"  CLIENTES SIM ({self._sim_lead_counter})  ")
+        try:
+            self.root.after(0, _do)
+        except Exception:
+            pass
+
+    def _sim_status_callback(self, status, detail=""):
+        """Callback de status do simulador (thread-safe)."""
+        def _do():
+            self.sim_lbl_stats.configure(
+                text=f"{status}: {detail}" if detail else status)
+            if status == "CONCLUIDO":
+                self.sim_btn_start.configure(state="normal")
+                self.sim_btn_pause.configure(state="disabled", text="  PAUSAR  ")
+                self.sim_btn_stop.configure(state="disabled")
+                self._sim_running = False
+            elif status == "SIMULANDO":
+                self.sim_btn_start.configure(state="disabled")
+                self.sim_btn_pause.configure(state="normal")
+                self.sim_btn_stop.configure(state="normal")
+            elif status == "PAUSADO":
+                self.sim_btn_pause.configure(text="  RETOMAR  ")
+            elif status == "PARADO":
+                self.sim_btn_start.configure(state="normal")
+                self.sim_btn_pause.configure(state="disabled", text="  PAUSAR  ")
+                self.sim_btn_stop.configure(state="disabled")
+                self._sim_running = False
+        try:
+            self.root.after(0, _do)
+        except Exception:
+            pass
+
+    def _sim_upload_file(self):
+        """Upload de planilha Excel/CSV com CPFs na coluna A."""
+        fp = filedialog.askopenfilename(
+            title="Selecione arquivo com CPFs (coluna A)",
+            filetypes=[("Excel/CSV", "*.xlsx *.xls *.csv"), ("Todos", "*.*")])
+        if not fp:
+            return
+        try:
+            from modules.cpf_simulator import CPFParser
+            cpfs = CPFParser.from_file(fp)
+            if cpfs:
+                # Inserir no text area
+                self.sim_cpf_text.delete("1.0", "end")
+                self.sim_cpf_text.insert("1.0", "\n".join(cpfs))
+                self._sim_cpf_list = cpfs
+                self.sim_lbl_cpf_count.configure(
+                    text=f"{len(cpfs)} CPFs carregados de {Path(fp).name}",
+                    fg=GREEN)
+                self._sim_append_log(
+                    f"Arquivo carregado: {Path(fp).name} — {len(cpfs)} CPFs", "SUCCESS")
+            else:
+                messagebox.showwarning("SIM",
+                    f"Nenhum CPF valido encontrado em {Path(fp).name}.\n"
+                    "Verifique se os CPFs estao na coluna A.")
+        except Exception as e:
+            messagebox.showerror("Erro", f"Erro ao ler arquivo:\n{e}")
+
+    def _sim_parse_cpfs(self):
+        """Faz parse dos CPFs digitados no text area."""
+        text = self.sim_cpf_text.get("1.0", "end").strip()
+        if not text:
+            messagebox.showwarning("SIM", "Digite ou cole CPFs no campo acima.")
+            return
+        try:
+            from modules.cpf_simulator import CPFParser
+            cpfs = CPFParser.from_text(text)
+            if cpfs:
+                self._sim_cpf_list = cpfs
+                self.sim_lbl_cpf_count.configure(
+                    text=f"{len(cpfs)} CPFs carregados", fg=GREEN)
+                self._sim_append_log(f"{len(cpfs)} CPFs parseados com sucesso", "SUCCESS")
+            else:
+                messagebox.showwarning("SIM",
+                    "Nenhum CPF valido encontrado.\n"
+                    "CPF deve ter 11 digitos.")
+        except Exception as e:
+            messagebox.showerror("Erro", f"Erro ao parsear CPFs:\n{e}")
+
+    def _sim_clear_cpfs(self):
+        """Limpa lista de CPFs."""
+        self.sim_cpf_text.delete("1.0", "end")
+        self._sim_cpf_list = []
+        self.sim_lbl_cpf_count.configure(text="0 CPFs carregados", fg=FG2)
+
+    def _sim_browse_output(self):
+        """Seleciona pasta de destino."""
+        d = filedialog.askdirectory(title="Selecione pasta para resultados da simulacao")
+        if d:
+            self.sim_output_dir.delete(0, "end")
+            self.sim_output_dir.insert(0, d)
+
+    def _sim_start(self):
+        """Inicia simulacao de CPFs enviando comandos ao agent thread."""
+        if not self._sim_cpf_list:
+            messagebox.showwarning("SIM",
+                "Nenhum CPF carregado!\n\n"
+                "1. Digite CPFs no campo ou\n"
+                "2. Faca upload de planilha (coluna A)\n"
+                "3. Clique 'CARREGAR CPFs'")
+            return
+        if self._pw_context is None:
+            messagebox.showwarning("SIM",
+                "Navegador nao esta ativo!\n\n"
+                "Aguarde o navegador iniciar pela aba LOGS A+C.")
+            return
+        if self._sim_running:
+            messagebox.showinfo("SIM", "Simulacao ja em andamento.")
+            return
+
+        # Inicializar engine se necessario
+        try:
+            from modules.cpf_simulator import CPFSimulatorEngine
+        except ImportError as e:
+            messagebox.showerror("Erro", f"Modulo cpf_simulator nao encontrado:\n{e}")
+            return
+
+        if self._sim_engine is None:
+            self._sim_engine = CPFSimulatorEngine()
+            self._sim_engine.log_callback = self._sim_log_callback
+            self._sim_engine.result_callback = self._sim_result_callback
+            self._sim_engine.status_callback = self._sim_status_callback
+
+        try:
+            self._sim_engine.delay_between = float(self.sim_delay.get() or "3")
+        except ValueError:
+            self._sim_engine.delay_between = 3.0
+
+        output_dir = self.sim_output_dir.get().strip()
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+            self._sim_engine.output_dir = output_dir
+
+        self._sim_running = True
+        self._sim_engine._stop_event.clear()
+        self._sim_engine._pause_event.set()
+        self._sim_engine._paused = False
+
+        cpf_list = list(self._sim_cpf_list)
+        self._sim_append_log(f"=== SIMULACAO INICIADA: {len(cpf_list)} CPFs ===", "HEADER")
+        self.sim_btn_start.configure(state="disabled")
+        self.sim_btn_pause.configure(state="normal")
+        self.sim_btn_stop.configure(state="normal")
+
+        # Enviar comando para o agent thread processar os CPFs
+        self.cmd_queue.put(("__sim_start__", cpf_list))
+
+    def _sim_pause(self):
+        """Pausa/retoma simulacao."""
+        if not self._sim_engine:
+            return
+        if self._sim_engine.is_paused:
+            self._sim_engine.resume()
+            self.sim_btn_pause.configure(text="  PAUSAR  ")
+        else:
+            self._sim_engine.pause()
+            self.sim_btn_pause.configure(text="  RETOMAR  ")
+
+    def _sim_stop(self):
+        """Para simulacao."""
+        if self._sim_engine:
+            self._sim_engine.stop()
+            self._sim_running = False
+
+    def _sim_export(self):
+        """Exporta resultados da simulacao."""
+        if not self._sim_leads:
+            messagebox.showinfo("SIM", "Nenhum resultado para exportar.")
+            return
+        fp = filedialog.asksaveasfilename(
+            title="Salvar Resultados Simulacao",
+            defaultextension=".xlsx",
+            initialfile=f"BMG_Simulacao_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+            filetypes=[("Excel", "*.xlsx"), ("CSV", "*.csv"), ("Todos", "*.*")])
+        if not fp:
+            return
+        if self._sim_engine:
+            self._sim_engine.all_results = self._sim_leads
+            if self._sim_engine.export_results(fp):
+                messagebox.showinfo("Exportar",
+                    f"Exportado com sucesso!\n{len(self._sim_leads)} resultados\n{fp}")
+            else:
+                messagebox.showerror("Erro", "Falha ao exportar.")
+
+    # ================================================================
+    # BMG DRAINER — (Sub-abas removidas: LOG esta em tab_ext_logs,
+    #                LEADS esta em tab_ext_clients)
+    # ================================================================
 
     # ================================================================
     # BMG DRAINER — Verificar status do navegador
@@ -1421,11 +1896,9 @@ class MainWindow:
             if self._drainer_engine:
                 stats = self._drainer_engine.get_stats_summary()
                 self.dr_lbl_stats.configure(text=stats)
-            # Atualizar botao da tab e sub-tab
-            self.tab_drainer_btn.configure(
-                text=f"  BMG DRAINER ({self._drainer_lead_counter})  ")
-            self.dr_subtab_leads_btn.configure(
-                text=f"  LEADS EXTRAIDOS ({self._drainer_lead_counter})  ")
+            # Atualizar botao da tab CLIENTES EXT
+            self.tab_ext_clients_btn.configure(
+                text=f"  CLIENTES EXT ({self._drainer_lead_counter})  ")
         try:
             self.root.after(0, _do)
         except Exception:
@@ -2035,6 +2508,356 @@ def _parse_client_result_str(text):
 
 
 # =============================================================================
+# SIM — Funcao de simulacao por CPF (executa dentro do agent thread async)
+# =============================================================================
+async def _sim_process_cpf_list(cpf_list, page, flow, main_window, logger, log_queue):
+    """
+    Processa lista de CPFs via Playwright.
+    
+    Fluxo para cada CPF:
+    1. Navegar para tela de prospeccao
+    2. Digitar CPF no campo #id-txt-cpf (so numeros, mascara auto-formata)
+    3. Aguardar ficha do cliente carregar
+    4. Verificar Banco Destino: vazio -> preencher 318; preenchido -> manter
+    5. Clicar em SIMULAR
+    6. Coletar dados dos produtos
+    7. Desistir da pre-simulacao
+    8. Proximo CPF
+    """
+    import time as _time
+    from modules.cpf_simulator import CPFParser
+
+    engine = main_window._sim_engine
+    if engine is None:
+        logger.error("[SIM] Engine nao inicializado")
+        return
+
+    engine.stats["total_cpfs"] = len(cpf_list)
+    engine.stats["processados"] = 0
+    engine.stats["sucesso"] = 0
+    engine.stats["erros"] = 0
+    engine.stats["pulados"] = 0
+    engine.stats["inicio"] = datetime.now()
+    engine._running = True
+    engine._update_status("SIMULANDO", f"0/{len(cpf_list)}")
+
+    PROSPECCAO_URL = "https://dnabmg.help.com.br/#/proposta/prospeccao"
+    CPF_FIELD = "#id-txt-cpf"
+
+    for idx, cpf in enumerate(cpf_list):
+        if engine._stop_event.is_set():
+            break
+
+        # Esperar se pausado
+        engine._pause_event.wait()
+        if engine._stop_event.is_set():
+            break
+
+        cpf_fmt = CPFParser.format_cpf(cpf)
+        engine._log(f"--- CPF {idx+1}/{len(cpf_list)}: {cpf_fmt} ---", "INFO")
+        engine._update_status("SIMULANDO", f"{idx+1}/{len(cpf_list)}: {cpf_fmt}")
+        start_time = _time.time()
+
+        result = {
+            "num": idx + 1,
+            "cpf": cpf_fmt,
+            "nome": "-",
+            "status": "erro",
+            "produtos": "-",
+            "valores": "-",
+            "banco_destino": "-",
+            "uf_beneficio": "-",
+            "renda_bruta": "-",
+            "erro_detalhe": "",
+            "tempo_segundos": 0,
+            "simulado_em": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+        }
+
+        try:
+            # 1. Navegar para prospeccao
+            current_url = page.url or ""
+            if "prospeccao" not in current_url.lower():
+                engine._log("Navegando para tela de prospeccao...", "INFO")
+                await page.goto(PROSPECCAO_URL, wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_timeout(2000)
+
+            # 2. Fechar popups antes de digitar
+            if flow:
+                try:
+                    await flow._close_bmg_known_popups()
+                except Exception:
+                    pass
+
+            # 3. Limpar e digitar CPF no campo
+            cpf_field = await page.wait_for_selector(CPF_FIELD, timeout=10000)
+            if not cpf_field:
+                engine._log(f"Campo CPF nao encontrado!", "ERROR")
+                result["erro_detalhe"] = "Campo #id-txt-cpf nao encontrado"
+                result["status"] = "erro"
+                engine.stats["erros"] += 1
+                engine.stats["processados"] += 1
+                result["tempo_segundos"] = round(_time.time() - start_time, 1)
+                if engine.result_callback:
+                    engine.result_callback(result)
+                continue
+
+            # Limpar campo existente
+            await cpf_field.click()
+            await cpf_field.fill("")
+            await page.wait_for_timeout(300)
+
+            # Digitar apenas numeros (mascara auto-formata)
+            await cpf_field.type(cpf, delay=80)
+            await page.wait_for_timeout(500)
+
+            # 4. Pressionar Enter ou clicar no icone de busca
+            try:
+                search_btn = await page.query_selector(
+                    "#id-txt-cpf + span, .input-group-addon, "
+                    "button.btn-primary, button[type='submit']")
+                if search_btn:
+                    await search_btn.click()
+                else:
+                    await page.keyboard.press("Enter")
+            except Exception:
+                await page.keyboard.press("Enter")
+
+            await page.wait_for_timeout(3000)
+
+            # 5. Fechar popups novamente
+            if flow:
+                try:
+                    await flow._close_bmg_known_popups()
+                except Exception:
+                    pass
+
+            # 6. Verificar se ficha do cliente carregou
+            # Tentar detectar nome do cliente
+            try:
+                nome_el = await page.query_selector(
+                    "#id-txt-nome, [ng-model*='nome'], .nome-cliente, "
+                    "input[name*='nome']")
+                if nome_el:
+                    nome_val = await nome_el.get_attribute("value") or ""
+                    if not nome_val:
+                        nome_val = await nome_el.inner_text() if await nome_el.is_visible() else ""
+                    if nome_val.strip():
+                        result["nome"] = nome_val.strip()
+                        engine._log(f"Cliente encontrado: {nome_val.strip()}", "SUCCESS")
+            except Exception:
+                pass
+
+            # 7. Verificar Banco Destino (REGRA: se vazio, preencher 318)
+            try:
+                banco_el = await page.query_selector(
+                    "#id-select-banco-destino, select[ng-model*='bancoDestino'], "
+                    "#bancoDestino, select[name*='banco']")
+                if banco_el:
+                    banco_val = await banco_el.evaluate("el => el.value") or ""
+                    if banco_val.strip() and banco_val.strip() != "":
+                        result["banco_destino"] = banco_val.strip()
+                        engine._log(f"Banco Destino ja preenchido: {banco_val.strip()}", "INFO")
+                    else:
+                        # PREENCHER 318 (REGRA ABSOLUTA)
+                        engine._log("Banco Destino VAZIO — preenchendo 318...", "WARNING")
+                        if flow and hasattr(flow, '_always_ensure_banco_destino_318'):
+                            await flow._always_ensure_banco_destino_318()
+                        else:
+                            await banco_el.select_option(value="318")
+                        result["banco_destino"] = "318"
+                        engine._log("Banco Destino = 318 OK", "SUCCESS")
+            except Exception as bd_err:
+                engine._log(f"Aviso banco destino: {bd_err}", "WARNING")
+
+            # 8. Extrair UF e Renda
+            try:
+                uf_el = await page.query_selector(
+                    "#id-select-uf, select[ng-model*='uf'], [name*='uf']")
+                if uf_el:
+                    uf_val = await uf_el.evaluate("el => el.value || el.innerText") or ""
+                    result["uf_beneficio"] = uf_val.strip()
+            except Exception:
+                pass
+
+            try:
+                renda_el = await page.query_selector(
+                    "#id-txt-renda, input[ng-model*='renda'], [name*='renda']")
+                if renda_el:
+                    renda_val = await renda_el.get_attribute("value") or ""
+                    result["renda_bruta"] = renda_val.strip()
+            except Exception:
+                pass
+
+            # 9. Clicar em SIMULAR
+            engine._log("Clicando em SIMULAR...", "INFO")
+            simular_clicked = False
+            simular_selectors = [
+                "button:has-text('Simular')",
+                "button:has-text('SIMULAR')",
+                "button.btn-success:has-text('Simular')",
+                "a:has-text('Simular')",
+                "#id-btn-simular",
+                "button[ng-click*='simular']",
+            ]
+            for sel in simular_selectors:
+                try:
+                    btn = await page.query_selector(sel)
+                    if btn and await btn.is_visible():
+                        await btn.click()
+                        simular_clicked = True
+                        break
+                except Exception:
+                    continue
+
+            if not simular_clicked:
+                engine._log("Botao SIMULAR nao encontrado!", "ERROR")
+                result["erro_detalhe"] = "Botao Simular nao encontrado"
+                result["status"] = "erro"
+                engine.stats["erros"] += 1
+                # Tentar desistir
+                try:
+                    if flow:
+                        await flow._click_desistir_safely()
+                except Exception:
+                    pass
+                engine.stats["processados"] += 1
+                result["tempo_segundos"] = round(_time.time() - start_time, 1)
+                if engine.result_callback:
+                    engine.result_callback(result)
+                continue
+
+            # 10. Aguardar resultado da simulacao
+            await page.wait_for_timeout(5000)
+
+            # Fechar popups pos-simulacao
+            if flow:
+                try:
+                    await flow._close_bmg_known_popups()
+                except Exception:
+                    pass
+
+            # 11. Coletar produtos via DOM
+            try:
+                produtos_text = []
+                valores_text = []
+
+                # Tentar extrair da tabela de produtos
+                rows = await page.query_selector_all(
+                    "table.table tbody tr, .produto-item, "
+                    ".resultado-simulacao tr, [ng-repeat*='produto']")
+                for row in rows:
+                    try:
+                        cells = await row.query_selector_all("td, .col, span")
+                        if len(cells) >= 2:
+                            nome_prod = (await cells[0].inner_text()).strip()
+                            valor_prod = (await cells[-1].inner_text()).strip()
+                            if nome_prod and nome_prod != "-":
+                                produtos_text.append(nome_prod)
+                                valores_text.append(valor_prod)
+                    except Exception:
+                        continue
+
+                if produtos_text:
+                    result["produtos"] = "; ".join(produtos_text)
+                    result["valores"] = "; ".join(valores_text)
+                    result["status"] = "sucesso"
+                    engine.stats["sucesso"] += 1
+                    engine._log(f"Simulacao OK: {len(produtos_text)} produto(s)", "SUCCESS")
+                else:
+                    result["status"] = "sucesso"
+                    result["produtos"] = "Sem produtos retornados"
+                    engine.stats["sucesso"] += 1
+                    engine._log("Simulacao concluida (sem produtos visiveis)", "WARNING")
+            except Exception as prod_err:
+                result["status"] = "sucesso"
+                result["produtos"] = f"Erro ao coletar: {prod_err}"
+                engine.stats["sucesso"] += 1
+
+            # 12. Desistir da pre-simulacao para proximo CPF
+            engine._log("Desistindo da pre-simulacao...", "INFO")
+            try:
+                if flow and hasattr(flow, '_click_desistir_safely'):
+                    await flow._click_desistir_safely()
+                else:
+                    desistir_selectors = [
+                        "button:has-text('Desistir')",
+                        "button:has-text('DESISTIR')",
+                        "button.btn-danger:has-text('Desistir')",
+                        "#id-btn-desistir",
+                        "a:has-text('Desistir')",
+                    ]
+                    for sel in desistir_selectors:
+                        try:
+                            btn = await page.query_selector(sel)
+                            if btn and await btn.is_visible():
+                                await btn.click()
+                                break
+                        except Exception:
+                            continue
+                await page.wait_for_timeout(2000)
+
+                # Confirmar desistencia se houver popup
+                if flow:
+                    await flow._close_bmg_known_popups()
+
+            except Exception as des_err:
+                engine._log(f"Aviso ao desistir: {des_err}", "WARNING")
+
+        except Exception as cpf_err:
+            result["status"] = "erro"
+            result["erro_detalhe"] = str(cpf_err)[:200]
+            engine.stats["erros"] += 1
+            engine._log(f"ERRO ao processar CPF {cpf_fmt}: {cpf_err}", "ERROR")
+
+            # Tentar recuperar — desistir e fechar popups
+            try:
+                if flow:
+                    await flow._close_bmg_known_popups()
+                    if hasattr(flow, '_click_desistir_safely'):
+                        await flow._click_desistir_safely()
+            except Exception:
+                pass
+
+        # Finalizar resultado deste CPF
+        result["tempo_segundos"] = round(_time.time() - start_time, 1)
+        engine.stats["processados"] += 1
+        if engine.result_callback:
+            engine.result_callback(result)
+
+        # Delay entre CPFs
+        if idx < len(cpf_list) - 1 and not engine._stop_event.is_set():
+            delay = engine.delay_between
+            engine._log(f"Aguardando {delay}s antes do proximo CPF...", "INFO")
+            await page.wait_for_timeout(int(delay * 1000))
+
+    # Concluido
+    engine._running = False
+    elapsed = datetime.now() - engine.stats["inicio"]
+    mins = int(elapsed.total_seconds() // 60)
+    secs = int(elapsed.total_seconds() % 60)
+    engine._log(f"=== SIMULACAO CONCLUIDA ===", "HEADER")
+    engine._log(
+        f"Total: {engine.stats['processados']}/{engine.stats['total_cpfs']} | "
+        f"Sucesso: {engine.stats['sucesso']} | Erros: {engine.stats['erros']} | "
+        f"Tempo: {mins:02d}:{secs:02d}", "SUCCESS")
+    engine._update_status("CONCLUIDO",
+        f"{engine.stats['processados']} CPFs em {mins:02d}:{secs:02d}")
+
+    # Auto-export se pasta definida
+    output_dir = engine.output_dir
+    if output_dir and engine.all_results:
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+            auto_file = os.path.join(
+                output_dir,
+                f"SIM_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx")
+            engine.all_results = main_window._sim_leads
+            engine.export_results(auto_file)
+        except Exception as exp_err:
+            engine._log(f"Erro auto-export: {exp_err}", "WARNING")
+
+
+# =============================================================================
 # THREAD DO AGENTE — Loop de comandos
 # =============================================================================
 def run_agent_thread(config: dict, log_queue: queue.Queue,
@@ -2125,8 +2948,8 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
         
         # v7.0: AGENT BRAIN — cerebro autonomo (3 niveis: DOM→Memoria→GPT)
         brain = AgentBrain(data_dir=str(BASE_DIR / "data"), learning_engine=learning)
-        logger.info(f"[v7.1] AgentBrain v{brain.VERSION} inicializado")
-        logger.info(f"[v7.1] {len(brain.SERGIO_RULES)} regras Sergio | "
+        logger.info(f"[v7.2] AgentBrain v{brain.VERSION} inicializado")
+        logger.info(f"[v7.2] {len(brain.SERGIO_RULES)} regras Sergio | "
                      f"{len(brain.memory.get('situacoes', {}))} situacoes memorizadas | "
                      f"{len(brain.memory.get('regras_aprendidas', []))} regras aprendidas")
         
@@ -2181,13 +3004,13 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             
             main_window.running = True
             
-            # v7.1: COMPARTILHAR Playwright context com GUI (para BMG Drainer)
+            # v7.2: COMPARTILHAR Playwright context com GUI (para BMG Drainer)
             main_window._pw_context = context
             main_window._pw_page = page
-            logger.info("[v7.1] Playwright context compartilhado com GUI (Drainer)")
+            logger.info("[v7.2] Playwright context compartilhado com GUI (Drainer)")
             
             logger.info("=" * 55)
-            logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica (v7.1)...")
+            logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica (v7.2)...")
             logger.info("=" * 55)
             log_queue.put(("cmd_done", 0, "Navegador pronto. Iniciando modo automatico..."))
             
@@ -2216,12 +3039,15 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                 except queue.Empty:
                     continue
                 
-                if cmd == "quit":
+                # Suportar comandos string e tuple
+                cmd_name = cmd if isinstance(cmd, str) else (cmd[0] if isinstance(cmd, tuple) else str(cmd))
+                
+                if cmd_name == "quit":
                     logger.info("Encerrando agente...")
                     break
                 
-                # v7.1: DRAINER — Extrair cookies do Playwright context
-                if cmd == "__dr_get_cookies__":
+                # v7.2: DRAINER — Extrair cookies do Playwright context
+                if cmd_name == "__dr_get_cookies__":
                     try:
                         if context is not None:
                             cookies = await context.cookies()
@@ -2233,6 +3059,19 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                     except Exception as e:
                         logger.error(f"[Drainer] Erro ao extrair cookies: {e}")
                         main_window._dr_receive_cookies([])
+                    continue
+
+                # v7.2: SIM — Processar lista de CPFs via Playwright
+                if isinstance(cmd, tuple) and len(cmd) == 2 and cmd[0] == "__sim_start__":
+                    cpf_list = cmd[1]
+                    logger.info(f"[SIM] Iniciando simulacao de {len(cpf_list)} CPFs")
+                    try:
+                        await _sim_process_cpf_list(
+                            cpf_list, page, flow, main_window, logger, log_queue)
+                    except Exception as e:
+                        logger.error(f"[SIM] Erro fatal na simulacao: {e}")
+                        if main_window._sim_engine:
+                            main_window._sim_engine._update_status("ERRO", str(e))
                     continue
                 
                 # Verificar se browser ainda esta vivo
@@ -2327,7 +3166,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                 elif cmd == "sessao":
                     try:
                         logger.info("=" * 55)
-                        logger.info("  SESSAO COMPLETA — Modo automatico (v7.1)")
+                        logger.info("  SESSAO COMPLETA — Modo automatico (v7.2)")
                         logger.info("=" * 55)
                         log_queue.put(("status", 1, "EXECUTANDO"))
                         
