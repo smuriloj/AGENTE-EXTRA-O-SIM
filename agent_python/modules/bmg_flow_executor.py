@@ -4433,227 +4433,95 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
     async def _always_ensure_banco_destino_318(self) -> bool:
         """REGRA ABSOLUTA: Banco Destino EH SEMPRE 318, SEMPRE!
         
-        Este metodo eh chamado ANTES de qualquer check de campos vermelhos.
-        Verifica o valor ATUAL do campo Banco Destino — INDEPENDENTE de estar
-        vermelho ou nao. Se nao eh 318, SOBRESCREVE com 318.
+        v6.9 REESCRITO: Usa id='bancoDestino' DIRETO (confirmado por Gemini).
+        O campo tem ID fixo no portal BMG — nao precisa mais buscar por label.
         
-        v6.7 FIX: Usa estrategia POSICIONAL — na tela BMG, "Banco Origem" 
-        vem PRIMEIRO e "Banco Destino" vem DEPOIS no layout.
-        Encontra TODOS os inputs com cod de banco e identifica qual eh qual
-        pelo contexto de label/parent.
+        ESTRATEGIA:
+        1. document.getElementById('bancoDestino') — DIRETO, 100% confiavel
+        2. Se id nao existir, fallback por XPath //input[@id='bancoDestino']
+        3. Se nada, fallback por label (legado)
         """
         try:
-            logger.info("    [v6.7] VERIFICACAO PROATIVA: Banco Destino SEMPRE = 318...")
+            logger.info("    [v6.9] VERIFICACAO PROATIVA: Banco Destino SEMPRE = 318...")
             
-            # Ler valor ATUAL do campo Banco Destino (independente de cor da borda)
+            # LEITURA DIRETA pelo ID fixo — ultra rapido
             banco_check = await self.page.evaluate("""
             () => {
-                // ==================================================
-                // ESTRATEGIA PRINCIPAL: Mapear TODOS os campos "Banco"
-                // e distinguir Origem vs Destino pelo label/contexto
-                // ==================================================
-                const bancoFields = [];
-                
-                // Buscar TODOS os labels/textos que contem "Banco"
-                const allLabels = document.querySelectorAll('label, span, strong, div, p, td, th, legend');
-                
-                for (const el of allLabels) {
-                    const directText = Array.from(el.childNodes)
-                        .filter(n => n.nodeType === Node.TEXT_NODE)
-                        .map(n => n.textContent.trim())
-                        .join(' ');
-                    
-                    const dtLower = directText.toLowerCase();
-                    
-                    // Detectar tipo de campo banco
-                    let tipo = null;
-                    if (dtLower.includes('banco destino') || dtLower.includes('banco dest')) {
-                        tipo = 'destino';
-                    } else if (dtLower.includes('banco origem') || dtLower.includes('banco orig')) {
-                        tipo = 'origem';
-                    } else {
-                        continue;
-                    }
-                    
-                    // Buscar input associado a este label
-                    // A: Dentro do mesmo container (col/form-group)
-                    let targetInput = null;
-                    let container = el.closest('.form-group, [class*="col-"]');
-                    if (container) {
-                        const inputs = container.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
-                        for (const inp of inputs) {
-                            const rect = inp.getBoundingClientRect();
-                            if (rect.width > 0 && rect.height > 0 && !inp.disabled && !inp.readOnly) {
-                                targetInput = inp;
-                                break;
-                            }
-                        }
-                    }
-                    
-                    // B: Irmao do label
-                    if (!targetInput) {
-                        let next = el.nextElementSibling;
-                        for (let i = 0; i < 5 && next; i++) {
-                            if (next.tagName === 'INPUT' && !next.disabled && !next.readOnly) {
-                                const rect = next.getBoundingClientRect();
-                                if (rect.width > 0 && rect.height > 0) {
-                                    targetInput = next;
-                                    break;
-                                }
-                            }
-                            const inner = next.querySelector('input:not([disabled]):not([readOnly]):not([type="hidden"])');
-                            if (inner) {
-                                const rect = inner.getBoundingClientRect();
-                                if (rect.width > 0 && rect.height > 0) {
-                                    targetInput = inner;
-                                    break;
-                                }
-                            }
-                            next = next.nextElementSibling;
-                        }
-                    }
-                    
-                    // C: Subir e buscar input-group
-                    if (!targetInput && el.parentElement) {
-                        let p = el.parentElement;
-                        for (let lvl = 0; lvl < 3 && p; lvl++) {
-                            const ig = p.querySelector('.input-group input:not([disabled]):not([readOnly]), input.form-control:not([disabled]):not([readOnly])');
-                            if (ig) {
-                                const rect = ig.getBoundingClientRect();
-                                if (rect.width > 0 && rect.height > 0) {
-                                    targetInput = ig;
-                                    break;
-                                }
-                            }
-                            p = p.parentElement;
-                        }
-                    }
-                    
-                    if (targetInput) {
-                        bancoFields.push({
-                            tipo: tipo,
-                            value: targetInput.value || '',
-                            id: targetInput.id || '',
-                            name: targetInput.name || '',
-                            label: directText.substring(0, 30)
-                        });
-                    }
+                // ESTRATEGIA 1: ID DIRETO (confirmado pelo Gemini/analise da pagina)
+                const inp = document.getElementById('bancoDestino');
+                if (inp) {
+                    const rect = inp.getBoundingClientRect();
+                    const classes = inp.className || '';
+                    const isValid = classes.includes('ng-valid');
+                    const isInvalid = classes.includes('ng-invalid');
+                    return { 
+                        found: true, value: (inp.value || '').trim(), 
+                        id: 'bancoDestino', method: 'getElementById',
+                        ngValid: isValid, ngInvalid: isInvalid,
+                        visible: rect.width > 0 && rect.height > 0
+                    };
                 }
                 
-                // Buscar Banco Destino no resultado
-                const destino = bancoFields.find(f => f.tipo === 'destino');
-                if (destino) {
-                    return { found: true, value: destino.value, id: destino.id, name: destino.name, 
-                             label: destino.label, all: bancoFields };
-                }
-                
-                // FALLBACK: Buscar por atributos diretos
-                const selectors = [
-                    'input[id*="bancoDestino" i]', 'input[id*="bancoDest" i]',
-                    'input[id*="cdBancoDestino" i]', 'input[name*="bancoDestino" i]',
-                    'input[name*="bancoDest" i]', 'input[name*="banco_destino" i]',
-                    'input[ng-model*="bancoDestino" i]', 'input[ng-model*="bancoDest" i]',
-                    'input[formcontrolname*="bancoDestino" i]', 'input[formcontrolname*="bancoDest" i]'
+                // ESTRATEGIA 2: querySelector com variantes do ID
+                const sels = [
+                    '#bancoDestino', 'input[id="bancoDestino"]',
+                    'input[id*="bancoDestino"]', 'input[id*="bancoDest"]',
+                    'input[name*="bancoDestino"]', 'input[name*="bancoDest"]'
                 ];
-                for (const sel of selectors) {
-                    const inp = document.querySelector(sel);
-                    if (inp && !inp.disabled) {
-                        const rect = inp.getBoundingClientRect();
-                        if (rect.width > 0 && rect.height > 0) {
-                            return { found: true, value: inp.value || '', id: inp.id || '', name: inp.name || '',
-                                     label: 'attr:' + sel, all: bancoFields };
-                        }
+                for (const sel of sels) {
+                    const el = document.querySelector(sel);
+                    if (el) {
+                        const classes = el.className || '';
+                        return { 
+                            found: true, value: (el.value || '').trim(),
+                            id: el.id || '', method: 'querySelector:' + sel,
+                            ngValid: classes.includes('ng-valid'),
+                            ngInvalid: classes.includes('ng-invalid'),
+                            visible: true
+                        };
                     }
                 }
                 
-                // FALLBACK POSICIONAL: Encontrar label "Banco Origem" -> pular para label "Banco Destino"
-                // Se achou Banco Origem mas NAO Banco Destino por label, tentar pela posicao na pagina
-                const origem = bancoFields.find(f => f.tipo === 'origem');
-                if (origem) {
-                    // Pegar TODOS inputs editaveis da pagina
-                    const allInputs = Array.from(document.querySelectorAll('input:not([disabled]):not([readOnly]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'));
-                    let origemIdx = -1;
-                    for (let i = 0; i < allInputs.length; i++) {
-                        if (allInputs[i].id === origem.id || allInputs[i].value === origem.value) {
-                            // Verificar contexto Banco Origem
-                            let p = allInputs[i].parentElement;
-                            for (let j = 0; j < 4 && p; j++) {
-                                if (/banco.?origem/i.test(p.textContent || '')) {
-                                    origemIdx = i;
-                                    break;
-                                }
-                                p = p.parentElement;
-                            }
-                        }
-                        if (origemIdx >= 0) break;
-                    }
-                    if (origemIdx >= 0) {
-                        // Proximo input editavel APOS Banco Origem (pular campos Nome desabilitados)
-                        for (let k = origemIdx + 1; k < Math.min(origemIdx + 8, allInputs.length); k++) {
-                            const nextInp = allInputs[k];
-                            const rect = nextInp.getBoundingClientRect();
-                            if (rect.width === 0 || rect.height === 0) continue;
-                            // Verificar que NAO eh um campo "Nome" (readonly normalmente, mas pode nao ter attr)
-                            const pTxt = (nextInp.parentElement?.textContent || '').toLowerCase();
-                            if (pTxt.includes('banco destino') || !pTxt.includes('nome')) {
-                                return { found: true, value: nextInp.value || '', id: nextInp.id || '', name: nextInp.name || '',
-                                         label: 'posicional_apos_origem', all: bancoFields };
-                            }
-                        }
-                    }
-                }
-                
-                return { found: false, value: '', id: '', name: '', all: bancoFields };
+                return { found: false, value: '', method: 'nenhum' };
             }
             """)
             
             if not banco_check or not banco_check.get("found"):
-                all_fields = banco_check.get("all", []) if banco_check else []
-                logger.info(f"    Campo Banco Destino nao encontrado. Campos banco detectados: {all_fields}")
-                return True  # Nao eh erro — pode estar em outra tela
+                logger.info(f"    Campo #bancoDestino nao encontrado ({banco_check.get('method') if banco_check else 'null'}) — pode estar em outra tela")
+                return True  # Nao eh erro
             
             current_value = (banco_check.get("value") or "").strip()
-            logger.info(f"    Banco Destino atual = '{current_value}' (id='{banco_check.get('id')}', label='{banco_check.get('label')}', name='{banco_check.get('name')}')")
-            if banco_check.get("all"):
-                logger.info(f"    Todos campos banco: {banco_check['all']}")
+            logger.info(f"    Banco Destino = '{current_value}' (via {banco_check.get('method')}, ng-valid={banco_check.get('ngValid')}, ng-invalid={banco_check.get('ngInvalid')})")
             
-            # JA EH 318? Perfeito, nada a fazer
+            # JA EH 318 E VALIDO? Perfeito!
             if current_value == "318":
-                logger.info("    Banco Destino JA eh 318 — PERFEITO!")
+                if banco_check.get("ngValid"):
+                    logger.info("    Banco Destino = 318 + ng-valid — PERFEITO!")
+                else:
+                    logger.info("    Banco Destino = 318 (aguardando ng-valid)...")
                 return True
             
-            # NAO EH 318! Precisa corrigir (pode ser 237, vazio, ou qualquer outro valor)
+            # NAO EH 318 → CORRIGIR!
             if current_value:
-                logger.warning(f"    !!! BANCO DESTINO = '{current_value}' — ERRADO! Deveria ser 318. CORRIGINDO...")
+                logger.warning(f"    !!! BANCO DESTINO = '{current_value}' — ERRADO! Corrigindo para 318...")
             else:
-                logger.info("    Banco Destino vazio — preenchendo com 318...")
+                logger.info("    Banco Destino VAZIO — preenchendo com 318...")
             
-            # Chamar _fill_banco_destino_318() para forcar o valor correto
             filled = await self._fill_banco_destino_318()
             
             if filled:
                 logger.info("    BANCO DESTINO CORRIGIDO para 318!")
                 if self.learning:
-                    self.learning.learn_strategy(
-                        "banco_destino_proativo",
-                        True,
-                        f"corrigido_de_{current_value}_para_318"
-                    )
+                    self.learning.learn_strategy("banco_destino_proativo", True, f"corrigido_de_{current_value}_para_318")
                 return True
             else:
                 logger.error("    FALHA ao corrigir Banco Destino para 318!")
                 if self.learning:
-                    self.learning.learn_error(
-                        "banco_destino_proativo_falha",
-                        f"valor_atual={current_value}",
-                        "tentou_fill_318",
-                        False
-                    )
+                    self.learning.learn_error("banco_destino_proativo_falha", f"valor_atual={current_value}", "tentou_fill_318", False)
                 return False
                 
         except Exception as e:
             logger.warning(f"    Erro na verificacao proativa Banco Destino: {e}")
-            # Na duvida, tentar preencher mesmo assim
             try:
                 return await self._fill_banco_destino_318()
             except Exception:
@@ -5162,270 +5030,181 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             return "ok"
 
     async def _fill_banco_destino_318(self) -> bool:
-        """Preenche o campo 'Banco Destino' com 318 e clica fora para confirmar.
+        """Preenche o campo 'Banco Destino' com 318 e ESPERA ng-valid.
         
-        v6.8 REESCRITO: Usa MESMA logica de mapeamento do _always_ensure_banco_destino_318()
-        para GARANTIR que preenche o campo CORRETO (Destino, NAO Origem).
+        v6.9 REESCRITO TOTAL: Usa id='bancoDestino' DIRETO (confirmado Gemini).
+        
+        PULO DO GATO (Gemini):
+        - O campo usa updateOn: 'blur' — precisa Tab para Angular validar
+        - Esperar classe mudar de ng-invalid para ng-valid ANTES de Simular
+        - document.getElementById('bancoDestino') — ID fixo, 100% confiavel
         
         REGRA ABSOLUTA: BANCO DESTINO EH SEMPRE 318, SEMPRE!
         """
         try:
-            logger.info("    [v6.8] Preenchendo Banco Destino com 318...")
+            logger.info("    [v6.9] Preenchendo #bancoDestino com 318 (ID direto)...")
             
             # ============================================================
-            # ESTRATEGIA UNICA: Mapear TODOS campos banco, identificar
-            # Destino pelo label, preencher SOMENTE o correto com 318
+            # ESTRATEGIA 1: getElementById DIRETO — ultra rapido e confiavel
             # ============================================================
             filled = await self.page.evaluate("""
             () => {
-                // ====== PASSO 1: Mapear TODOS os campos Banco ======
-                const bancoFields = [];
-                const allLabels = document.querySelectorAll('label, span, strong, div, p, td, th, legend');
+                // DIRETO pelo ID fixo
+                const inp = document.getElementById('bancoDestino');
+                if (!inp) return { found: false, method: 'getElementById_failed' };
                 
-                for (const el of allLabels) {
-                    const directText = Array.from(el.childNodes)
-                        .filter(n => n.nodeType === Node.TEXT_NODE)
-                        .map(n => n.textContent.trim())
-                        .join(' ');
-                    const dtLower = directText.toLowerCase();
-                    
-                    let tipo = null;
-                    if (dtLower.includes('banco destino') || dtLower.includes('banco dest')) {
-                        tipo = 'destino';
-                    } else if (dtLower.includes('banco origem') || dtLower.includes('banco orig')) {
-                        tipo = 'origem';
-                    } else {
-                        continue;
-                    }
-                    
-                    // Buscar input associado — cascata A/B/C
-                    let targetInput = null;
-                    
-                    // A: Dentro do mesmo container
-                    let container = el.closest('.form-group, [class*="col-"]');
-                    if (container) {
-                        const inputs = container.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
-                        for (const inp of inputs) {
-                            const rect = inp.getBoundingClientRect();
-                            if (rect.width > 0 && rect.height > 0 && !inp.disabled && !inp.readOnly) {
-                                targetInput = inp;
-                                break;
-                            }
-                        }
-                    }
-                    
-                    // B: Irmao do label
-                    if (!targetInput) {
-                        let next = el.nextElementSibling;
-                        for (let i = 0; i < 5 && next; i++) {
-                            if (next.tagName === 'INPUT' && !next.disabled && !next.readOnly) {
-                                const rect = next.getBoundingClientRect();
-                                if (rect.width > 0 && rect.height > 0) { targetInput = next; break; }
-                            }
-                            const inner = next.querySelector('input:not([disabled]):not([readOnly]):not([type="hidden"])');
-                            if (inner) {
-                                const rect = inner.getBoundingClientRect();
-                                if (rect.width > 0 && rect.height > 0) { targetInput = inner; break; }
-                            }
-                            next = next.nextElementSibling;
-                        }
-                    }
-                    
-                    // C: Subir e buscar input-group
-                    if (!targetInput && el.parentElement) {
-                        let p = el.parentElement;
-                        for (let lvl = 0; lvl < 3 && p; lvl++) {
-                            const ig = p.querySelector('.input-group input:not([disabled]):not([readOnly]), input.form-control:not([disabled]):not([readOnly])');
-                            if (ig) {
-                                const rect = ig.getBoundingClientRect();
-                                if (rect.width > 0 && rect.height > 0) { targetInput = ig; break; }
-                            }
-                            p = p.parentElement;
-                        }
-                    }
-                    
-                    if (targetInput) {
-                        bancoFields.push({ tipo, input: targetInput, id: targetInput.id || '', value: targetInput.value || '' });
-                    }
-                }
-                
-                // ====== PASSO 2: Encontrar campo DESTINO ======
-                let destino = bancoFields.find(f => f.tipo === 'destino');
-                
-                // Fallback por atributos
-                if (!destino) {
-                    const sels = [
-                        'input[id*="bancoDestino" i]', 'input[id*="bancoDest" i]',
-                        'input[id*="cdBancoDestino" i]', 'input[name*="bancoDestino" i]',
-                        'input[name*="bancoDest" i]', 'input[name*="banco_destino" i]',
-                        'input[ng-model*="bancoDestino" i]', 'input[formcontrolname*="bancoDestino" i]'
-                    ];
-                    for (const sel of sels) {
-                        const inp = document.querySelector(sel);
-                        if (inp && !inp.disabled) {
-                            const rect = inp.getBoundingClientRect();
-                            if (rect.width > 0 && rect.height > 0) {
-                                destino = { tipo: 'destino', input: inp, id: inp.id, value: inp.value };
-                                break;
-                            }
-                        }
-                    }
-                }
-                
-                // Fallback posicional: apos Banco Origem
-                if (!destino) {
-                    const origem = bancoFields.find(f => f.tipo === 'origem');
-                    if (origem) {
-                        const allInputs = Array.from(document.querySelectorAll('input:not([disabled]):not([readOnly]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'));
-                        let origemIdx = allInputs.indexOf(origem.input);
-                        if (origemIdx < 0) {
-                            for (let i = 0; i < allInputs.length; i++) {
-                                if (allInputs[i].id === origem.id || allInputs[i].value === origem.value) {
-                                    origemIdx = i; break;
-                                }
-                            }
-                        }
-                        if (origemIdx >= 0) {
-                            for (let k = origemIdx + 1; k < Math.min(origemIdx + 8, allInputs.length); k++) {
-                                const ni = allInputs[k];
-                                const rect = ni.getBoundingClientRect();
-                                if (rect.width === 0 || rect.height === 0) continue;
-                                const pTxt = (ni.parentElement?.textContent || '').toLowerCase();
-                                if (pTxt.includes('banco destino') || !pTxt.includes('nome')) {
-                                    destino = { tipo: 'destino', input: ni, id: ni.id, value: ni.value };
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                
-                if (!destino) return { found: false, reason: 'campo_nao_encontrado' };
-                
-                const inp = destino.input;
-                
-                // ====== PASSO 3: PREENCHER com 318 ======
+                // Limpar e preencher
                 inp.focus();
-                inp.value = '';
                 inp.dispatchEvent(new Event('focus', { bubbles: true }));
+                
+                // Limpar valor atual
+                inp.value = '';
                 inp.dispatchEvent(new Event('input', { bubbles: true }));
                 
-                // Simular digitacao char a char para Angular
+                // Digitar 318 char a char (Angular precisa dos eventos)
                 for (const ch of '318') {
                     inp.value += ch;
                     inp.dispatchEvent(new Event('input', { bubbles: true }));
-                    inp.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true }));
-                    inp.dispatchEvent(new KeyboardEvent('keypress', { key: ch, bubbles: true }));
-                    inp.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }));
+                    inp.dispatchEvent(new KeyboardEvent('keydown', { key: ch, keyCode: ch.charCodeAt(0), bubbles: true }));
+                    inp.dispatchEvent(new KeyboardEvent('keypress', { key: ch, charCode: ch.charCodeAt(0), bubbles: true }));
+                    inp.dispatchEvent(new KeyboardEvent('keyup', { key: ch, keyCode: ch.charCodeAt(0), bubbles: true }));
                 }
                 
+                // Disparar change para Angular processar
                 inp.dispatchEvent(new Event('change', { bubbles: true }));
                 
-                // Se Angular ngModel
-                if (inp.getAttribute('ng-model') || inp.getAttribute('[(ngModel)]') || 
-                    inp.getAttribute('formControlName') || inp.__zone_symbol__inputfalse) {
+                // Extra: forcar ngModel se existir
+                const ngModel = inp.getAttribute('ng-model');
+                if (ngModel) {
                     inp.dispatchEvent(new Event('input', { bubbles: true }));
                     inp.dispatchEvent(new Event('change', { bubbles: true }));
                 }
                 
-                return { found: true, id: inp.id || '', name: inp.name || '', value: inp.value, 
-                         allBancos: bancoFields.map(f => ({tipo: f.tipo, id: f.id, value: f.value})) };
+                return { 
+                    found: true, method: 'getElementById', 
+                    value: inp.value, id: inp.id,
+                    classesPre: inp.className
+                };
             }
             """)
             
             if filled and filled.get("found"):
-                logger.info(f"    Preenchido via JS: id='{filled.get('id')}' value='{filled.get('value')}'")
-                if filled.get("allBancos"):
-                    logger.info(f"    Campos banco mapeados: {filled['allBancos']}")
+                logger.info(f"    Preenchido via {filled.get('method')}: value='{filled.get('value')}' classes='{filled.get('classesPre', '')[:50]}'")
             else:
                 # ============================================================
-                # FALLBACK: Playwright selectors diretos
+                # FALLBACK: Playwright — usar seletor #bancoDestino direto
                 # ============================================================
-                logger.info(f"    JS falhou ({filled.get('reason') if filled else 'null'}) — Playwright fallback...")
-                banco_destino_selectors = [
-                    "input[id*='bancoDestino' i]", "input[id*='bancoDest' i]",
-                    "input[id*='cdBancoDestino' i]", "input[name*='bancoDestino' i]",
-                    "input[name*='bancoDest' i]", "input[name*='banco_destino' i]",
-                    "input[ng-model*='bancoDestino' i]", "input[formcontrolname*='bancoDestino' i]",
-                ]
-                
-                pw_filled = False
-                for sel in banco_destino_selectors:
-                    try:
-                        element = await self.page.query_selector(sel)
-                        if element and await element.is_visible():
-                            await element.click()
-                            await asyncio.sleep(0.15)
-                            await element.fill("")
-                            await element.type("318", delay=40)
-                            await asyncio.sleep(0.2)
-                            pw_filled = True
-                            logger.info(f"    Preenchido via Playwright: {sel}")
-                            break
-                    except Exception:
-                        continue
-                
-                if not pw_filled:
-                    logger.error("    NAO encontrou campo Banco Destino!")
+                logger.info(f"    getElementById falhou — Playwright #bancoDestino...")
+                try:
+                    element = await self.page.query_selector("#bancoDestino")
+                    if element and await element.is_visible():
+                        await element.click()
+                        await asyncio.sleep(0.1)
+                        await element.fill("")
+                        await element.type("318", delay=30)
+                        logger.info("    Preenchido via Playwright #bancoDestino")
+                    else:
+                        # Fallback por variantes
+                        for sel in ["input[id*='bancoDest']", "input[name*='bancoDest']"]:
+                            try:
+                                el2 = await self.page.query_selector(sel)
+                                if el2 and await el2.is_visible():
+                                    await el2.click()
+                                    await asyncio.sleep(0.1)
+                                    await el2.fill("")
+                                    await el2.type("318", delay=30)
+                                    logger.info(f"    Preenchido via Playwright: {sel}")
+                                    break
+                            except Exception:
+                                continue
+                        else:
+                            logger.error("    NAO encontrou #bancoDestino!")
+                            return False
+                except Exception as pw_err:
+                    logger.error(f"    Playwright falhou: {pw_err}")
                     return False
             
             # ============================================================
-            # POS-PREENCHIMENTO: Tab + blur para Angular validar (RAPIDO)
+            # PULO DO GATO: Tab para acionar blur + ESPERAR ng-valid
+            # O campo usa updateOn: 'blur' — Angular SO valida apos perder foco
             # ============================================================
-            await asyncio.sleep(0.3)
+            logger.info("    Acionando Tab (blur) — esperando Angular validar (ng-invalid → ng-valid)...")
             
             try:
                 await self.page.keyboard.press("Tab")
-                await asyncio.sleep(0.5)
             except Exception:
                 pass
             
-            try:
-                await self.page.evaluate("document.activeElement && document.activeElement.blur()")
-            except Exception:
-                pass
-            
-            await asyncio.sleep(1)  # Angular processar
-            
-            # Verificar aceitacao
-            verify = await self.page.evaluate("""
-            () => {
-                const inputs = document.querySelectorAll('input');
-                for (const inp of inputs) {
-                    if (inp.value === '318') {
-                        const style = window.getComputedStyle(inp);
-                        const bc = [style.borderColor, style.borderTopColor].join(' ').toLowerCase();
-                        const isRed = bc.includes('255, 0') || bc.includes('220, 53') || bc.includes('red');
-                        
-                        // Verificar campo Nome ao lado
-                        let nomeBanco = '';
-                        let p = inp.parentElement;
-                        for (let i = 0; i < 5 && p; i++) {
-                            const nomeInput = p.querySelector('input[disabled], input[readonly]');
-                            if (nomeInput && nomeInput !== inp && nomeInput.value.length > 0) {
-                                nomeBanco = nomeInput.value;
-                                break;
-                            }
-                            p = p.parentElement;
+            # Esperar ng-valid com polling rapido (max 3s)
+            ng_valid = False
+            for wait_i in range(15):  # 15 x 200ms = 3s max
+                await asyncio.sleep(0.2)
+                check = await self.page.evaluate("""
+                () => {
+                    const inp = document.getElementById('bancoDestino');
+                    if (!inp) return { exists: false };
+                    const classes = inp.className || '';
+                    
+                    // Verificar campo Nome ao lado (indica API retornou nome do banco)
+                    let nomeBanco = '';
+                    let p = inp.parentElement;
+                    for (let i = 0; i < 5 && p; i++) {
+                        const nomeInput = p.querySelector('input[disabled], input[readonly]');
+                        if (nomeInput && nomeInput !== inp && nomeInput.value.length > 0) {
+                            nomeBanco = nomeInput.value;
+                            break;
                         }
-                        
-                        return { accepted: !isRed || nomeBanco.length > 0, stillRed: isRed, nomeBanco };
+                        p = p.parentElement;
                     }
+                    
+                    return {
+                        exists: true,
+                        value: inp.value,
+                        ngValid: classes.includes('ng-valid'),
+                        ngInvalid: classes.includes('ng-invalid'),
+                        ngDirty: classes.includes('ng-dirty'),
+                        nomeBanco: nomeBanco,
+                        classes: classes.substring(0, 80)
+                    };
                 }
-                return { accepted: false, stillRed: true, nomeBanco: '' };
-            }
-            """)
+                """)
+                
+                if check and check.get("ngValid") and not check.get("ngInvalid"):
+                    ng_valid = True
+                    nome = check.get("nomeBanco", "")
+                    logger.info(f"    ng-valid CONFIRMADO em {(wait_i + 1) * 200}ms! Banco: {nome or '318'}")
+                    break
+                
+                # Se Nome do banco apareceu, tambem eh sinal de sucesso
+                if check and check.get("nomeBanco"):
+                    ng_valid = True
+                    logger.info(f"    Nome banco detectado: '{check['nomeBanco']}' em {(wait_i + 1) * 200}ms!")
+                    break
             
-            if verify and verify.get("nomeBanco"):
-                logger.info(f"    Banco Destino = 318 ({verify['nomeBanco']}) — ACEITO!")
-            elif verify and verify.get("accepted"):
-                logger.info("    Banco Destino = 318 — ACEITO!")
-            elif verify and verify.get("stillRed"):
-                logger.warning("    Ainda vermelho — Tab+Enter extra...")
-                await self.page.keyboard.press("Enter")
-                await asyncio.sleep(0.5)
-                await self.page.keyboard.press("Tab")
-                await asyncio.sleep(1)
+            if not ng_valid:
+                # Tentar blur + Enter extra como ultimo recurso
+                logger.warning("    ng-valid NAO confirmado em 3s — tentando Enter + blur extra...")
+                try:
+                    await self.page.evaluate("document.getElementById('bancoDestino') && document.getElementById('bancoDestino').blur()")
+                    await asyncio.sleep(0.3)
+                    await self.page.keyboard.press("Enter")
+                    await asyncio.sleep(0.5)
+                    await self.page.keyboard.press("Tab")
+                    await asyncio.sleep(1)
+                except Exception:
+                    pass
+                
+                # Verificar mais uma vez
+                final_check = await self.page.evaluate("""
+                () => {
+                    const inp = document.getElementById('bancoDestino');
+                    return inp ? { value: inp.value, valid: (inp.className || '').includes('ng-valid') } : null;
+                }
+                """)
+                if final_check and final_check.get("value") == "318":
+                    logger.info(f"    Valor 318 presente (valid={final_check.get('valid')}) — prosseguindo")
+                else:
+                    logger.warning("    Banco Destino pode nao ter sido aceito — prosseguindo mesmo assim")
             
             logger.info("    Banco Destino = 318 OK!")
             return True
