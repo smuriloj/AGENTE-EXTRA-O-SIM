@@ -93,6 +93,7 @@ class BMGFlowExecutor:
         config: Dict,
         anti_detection=None,
         learning_engine=None,
+        agent_brain=None,
     ):
         self.page = page
         self.vision = vision_module
@@ -103,6 +104,9 @@ class BMGFlowExecutor:
         
         # v6.6: LEARNING ENGINE — aprendizado persistente
         self.learning = learning_engine
+        
+        # v7.0: AGENT BRAIN — cerebro autonomo (3 niveis: DOM→Memoria→GPT)
+        self.brain = agent_brain
         
         # v6.6: CLIENT CALLBACK — envia dados de cada cliente em tempo real
         # Callback assinatura: callback(client_result: ClientResult)
@@ -130,6 +134,11 @@ class BMGFlowExecutor:
         self.unknown_screens: List[Dict[str, str]] = []
         self.unknown_dir = os.path.join(self.screenshot_dir, "TELAS_DESCONHECIDAS")
         os.makedirs(self.unknown_dir, exist_ok=True)
+        
+        if self.brain:
+            logger.info(f"[v7.0] AgentBrain conectado — {len(self.brain.SERGIO_RULES)} regras Sergio")
+            logger.info(f"[v7.0] Memoria: {len(self.brain.memory.get('situacoes', {}))} situacoes, "
+                         f"{len(self.brain.memory.get('regras_aprendidas', []))} regras aprendidas")
 
     # =========================================================================
     # v7.0: SERGIO_BRAIN — MASTER PROMPT (CEREBRO DO ROBOT)
@@ -778,16 +787,31 @@ IMPORTANTE:
                             context=f"Vision AI: tela desconhecida durante '{context}'",
                             details=f"GPT descricao: {desc} | Acao recomendada: {rec_action}"
                         )
-                        # v7.0: CEREBRO DECIDE em vez de ficar parado
+                        # v7.0: BRAIN AUTONOMO resolve tela desconhecida (3 niveis)
                         try:
-                            decision = await self._gpt_decide(
-                                context=f"Tela desconhecida durante '{context}'. Descricao: {desc}",
-                                screenshot=screenshot_bytes,
-                                extra_info=f"Acao recomendada pelo Vision generico: {rec_action}"
-                            )
-                            if decision.get("decisao") and decision.get("decisao") != "nothing":
-                                logger.info(f"  [CEREBRO] Decidiu: {decision.get('decisao')} | {decision.get('raciocinio', '')}")
-                                await self._execute_gpt_decision(decision)
+                            if self.brain:
+                                brain_result = await self.brain.autonomous_loop(
+                                    page=self.page,
+                                    vision_module=self.vision,
+                                    flow_executor=self,
+                                    context=f"Tela desconhecida: {desc}",
+                                    max_iterations=5,
+                                    timeout_seconds=20.0,
+                                )
+                                if brain_result.get("success"):
+                                    logger.info(f"  [BRAIN] Resolveu tela desconhecida: {brain_result.get('acoes_executadas', [])}")
+                                else:
+                                    logger.warning(f"  [BRAIN] Nao resolveu: {brain_result.get('reason', '?')}")
+                            else:
+                                # Fallback: _gpt_decide direto (sem Brain)
+                                decision = await self._gpt_decide(
+                                    context=f"Tela desconhecida durante '{context}'. Descricao: {desc}",
+                                    screenshot=screenshot_bytes,
+                                    extra_info=f"Acao recomendada pelo Vision generico: {rec_action}"
+                                )
+                                if decision.get("decisao") and decision.get("decisao") != "nothing":
+                                    logger.info(f"  [CEREBRO] Decidiu: {decision.get('decisao')} | {decision.get('raciocinio', '')}")
+                                    await self._execute_gpt_decision(decision)
                         except Exception as brain_err:
                             logger.debug(f"  [CEREBRO] Erro: {brain_err}")
                     
@@ -5177,24 +5201,43 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 except Exception:
                     continue
             
-            # PASSO 2.5 (v7.0): CEREBRO GPT decide antes de desistir
+            # PASSO 2.5 (v7.0): CEREBRO AUTONOMO decide antes de desistir
+            # v7.0: Usar AgentBrain (3 niveis) se disponivel, senao _gpt_decide
             try:
-                screenshot_bytes = await self.page.screenshot(type="png")
-                decision = await self._gpt_decide(
-                    context=f"ESCAPE DE EMERGENCIA: {context}. Popups ja fechados. Que fazer?",
-                    screenshot=screenshot_bytes,
-                    extra_info="O robot esta preso e precisa tomar uma decisao URGENTE."
-                )
-                if decision.get("confianca", 0) > 0.5 and decision.get("decisao") not in ("desistir_e_proximo", "skip_client"):
-                    logger.info(f"  [ESCAPE-CEREBRO] GPT tem solucao: {decision.get('decisao')} ({decision.get('raciocinio', '')})")
-                    success = await self._execute_gpt_decision(decision)
-                    if success:
-                        logger.info("  [ESCAPE-CEREBRO] Solucao do GPT FUNCIONOU!")
+                if self.brain:
+                    # v7.0 BRAIN: Loop autonomo tenta resolver (max 5 iteracoes, 30s)
+                    brain_result = await self.brain.autonomous_loop(
+                        page=self.page,
+                        vision_module=self.vision,
+                        flow_executor=self,
+                        context=f"ESCAPE EMERGENCIA: {context}",
+                        max_iterations=5,
+                        timeout_seconds=30.0,
+                    )
+                    if brain_result.get("success"):
+                        logger.info(f"  [ESCAPE-BRAIN] Brain resolveu em {brain_result.get('iterations', '?')} iteracoes!")
+                        logger.info(f"  [ESCAPE-BRAIN] Acoes: {brain_result.get('acoes_executadas', [])}")
                         return True
                     else:
-                        logger.warning("  [ESCAPE-CEREBRO] Solucao do GPT falhou — prosseguindo com Desistir")
+                        logger.warning(f"  [ESCAPE-BRAIN] Brain nao resolveu: {brain_result.get('reason', '?')}")
                 else:
-                    logger.info(f"  [ESCAPE-CEREBRO] GPT concorda: desistir (confianca {decision.get('confianca', 0):.0%})")
+                    # Fallback: _gpt_decide direto (sem Brain)
+                    screenshot_bytes = await self.page.screenshot(type="png")
+                    decision = await self._gpt_decide(
+                        context=f"ESCAPE DE EMERGENCIA: {context}. Popups ja fechados. Que fazer?",
+                        screenshot=screenshot_bytes,
+                        extra_info="O robot esta preso e precisa tomar uma decisao URGENTE."
+                    )
+                    if decision.get("confianca", 0) > 0.5 and decision.get("decisao") not in ("desistir_e_proximo", "skip_client"):
+                        logger.info(f"  [ESCAPE-CEREBRO] GPT tem solucao: {decision.get('decisao')} ({decision.get('raciocinio', '')})")
+                        success = await self._execute_gpt_decision(decision)
+                        if success:
+                            logger.info("  [ESCAPE-CEREBRO] Solucao do GPT FUNCIONOU!")
+                            return True
+                        else:
+                            logger.warning("  [ESCAPE-CEREBRO] Solucao do GPT falhou — prosseguindo com Desistir")
+                    else:
+                        logger.info(f"  [ESCAPE-CEREBRO] GPT concorda: desistir (confianca {decision.get('confianca', 0):.0%})")
             except Exception as brain_e:
                 logger.debug(f"  [ESCAPE-CEREBRO] Erro: {brain_e}")
 
@@ -6961,7 +7004,7 @@ Retorne JSON:
         - Recovery inteligente baseado em experiencias anteriores
         """
         logger.info("=" * 80)
-        logger.info("INICIANDO SESSAO DE ATIVACAO DE LEADS (v6.6)")
+        logger.info("INICIANDO SESSAO DE ATIVACAO DE LEADS (v7.0 — AgentBrain)")
         logger.info(f"Balde: {nivel_1} -> {nivel_2}")
         logger.info(f"Max clientes: {max_clients}")
         
@@ -6969,6 +7012,13 @@ Retorne JSON:
         if self.learning:
             self.learning.start_session()
             logger.info(self.learning.get_intelligence_summary())
+        
+        # v7.0: Iniciar sessao do AgentBrain
+        if self.brain:
+            self.brain.start_session()
+            logger.info(f"[v7.0] AgentBrain: sessao iniciada")
+            logger.info(f"[v7.0] Memoria: {len(self.brain.memory.get('situacoes', {}))} situacoes aprendidas")
+            logger.info(f"[v7.0] Regras aprendidas: {len(self.brain.memory.get('regras_aprendidas', []))}")
         
         logger.info("=" * 80)
 
@@ -7067,6 +7117,24 @@ Retorne JSON:
                         self.learning.learn_popup("beneficios_pre_client", "handle_beneficios", True)
                     await asyncio.sleep(3)
 
+                # v7.0: BRAIN PRE-SCAN — Loop autonomo limpa tela ANTES de processar
+                if self.brain:
+                    try:
+                        logger.info(f"  [BRAIN] Pre-scan autonomo para cliente {client_num}...")
+                        pre_scan = await self.brain.autonomous_loop(
+                            page=self.page,
+                            vision_module=self.vision,
+                            flow_executor=self,
+                            context=f"Pre-scan cliente {client_num}: limpar popups/verificar tela",
+                            max_iterations=8,
+                            timeout_seconds=30.0,
+                        )
+                        if pre_scan.get("acoes_executadas"):
+                            logger.info(f"  [BRAIN] Pre-scan: {len(pre_scan['acoes_executadas'])} acoes em "
+                                         f"{pre_scan['iterations']} iteracoes — {pre_scan['reason']}")
+                    except Exception as brain_pre_err:
+                        logger.debug(f"  [BRAIN] Pre-scan erro (ignorando): {brain_pre_err}")
+
                 # Processar cliente
                 client_start = datetime.now()
                 result = await self.process_current_client()
@@ -7096,6 +7164,21 @@ Retorne JSON:
                     f"  >>> ClientResult(cpf='{result.cpf}', nome='{result.nome}', "
                     f"status='{result.status}', produtos={len(result.produtos)})"
                 )
+
+                # v7.0: BRAIN LEARNING — registrar resultado do cliente para aprendizado
+                if self.brain:
+                    try:
+                        page_text = await self._get_page_text()
+                        self.brain.learn_situation_result(
+                            page_text=page_text[:500],
+                            visible_buttons=[],
+                            popup_text="",
+                            acoes=["process_client"],
+                            success=result.success,
+                            situacao_desc=f"Cliente {result.cpf}: {result.status} ({len(result.produtos)} produtos)",
+                        )
+                    except Exception:
+                        pass
 
                 # Escrever no Excel
                 if result.success and result.produtos:
@@ -7200,6 +7283,11 @@ Retorne JSON:
         if self.learning:
             self.learning.end_session(summary)
             logger.info(self.learning.get_intelligence_summary())
+        
+        # v7.0: Finalizar sessao do AgentBrain + salvar memoria
+        if self.brain:
+            self.brain.end_session()
+            logger.info(self.brain.get_stats())
         
         logger.info("=" * 80)
 

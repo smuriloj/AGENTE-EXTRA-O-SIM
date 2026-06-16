@@ -1134,6 +1134,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             from modules.anti_detection import AntiDetection, HumanProfile
             from rules.rule_engine import RuleEngine
             from modules.learning_engine import LearningEngine
+            from modules.agent_brain import AgentBrain
         except ImportError as e:
             logger.error(f"Modulo nao encontrado: {e}")
             log_queue.put(("cmd_error", 0, f"Modulo {e} nao encontrado"))
@@ -1158,6 +1159,13 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
         # v6.6: LEARNING ENGINE — aprendizado persistente
         learning = LearningEngine(data_dir=str(BASE_DIR / "data"))
         logger.info(learning.get_intelligence_summary())
+        
+        # v7.0: AGENT BRAIN — cerebro autonomo (3 niveis: DOM→Memoria→GPT)
+        brain = AgentBrain(data_dir=str(BASE_DIR / "data"), learning_engine=learning)
+        logger.info(f"[v7.0] AgentBrain v{brain.VERSION} inicializado")
+        logger.info(f"[v7.0] {len(brain.SERGIO_RULES)} regras Sergio | "
+                     f"{len(brain.memory.get('situacoes', {}))} situacoes memorizadas | "
+                     f"{len(brain.memory.get('regras_aprendidas', []))} regras aprendidas")
         
         profile = HumanProfile(typing_speed_wpm=45, typing_variance=0.3,
                                mouse_speed=1.0, pause_between_actions=(0.5, 2.0),
@@ -1198,7 +1206,8 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             flow = BMGFlowExecutor(page=page, vision_module=vision,
                                    excel_manager=excel, rule_engine=rules,
                                    config=config, anti_detection=anti,
-                                   learning_engine=learning)
+                                   learning_engine=learning,
+                                   agent_brain=brain)
             
             # v6.6: CALLBACK — envia dados de cada cliente em TEMPO REAL para GUI
             def _on_client_done(result):
