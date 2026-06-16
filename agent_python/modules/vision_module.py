@@ -115,9 +115,10 @@ REGRAS:
     ESCOLHER o beneficio com MAIOR "Renda Bruta". Este popup aparece quando
     o cliente tem multiplos beneficios e BLOQUEIA toda a tela ate selecionar um.
 11. Se tela "Identificacao do Cliente" com campo "Banco Destino" em VERMELHO (borda vermelha/laranja) →
-    screen_type = "client_data", notes = "campo_vermelho_banco_destino",
-    suggested_action = "fill_banco_destino_318". O campo DEVE ser preenchido com "318" (BMG).
-    BANCO DESTINO EH SEMPRE 318, SEMPRE! NUNCA usar outro valor.
+    screen_type = "client_data", notes = "campo_vermelho_banco_destino".
+    REGRA SERGIO ATUALIZADA:
+    - Se campo VAZIO → suggested_action = "fill_banco_destino_318" (preencher com 318)
+    - Se campo JA PREENCHIDO com qualquer valor (237, 341, etc) → suggested_action = "click_simular" (NAO MEXER!)
     Se QUALQUER OUTRO campo esta com borda vermelha → notes = "campo_vermelho_outro",
     suggested_action = "click_desistir" (desistir do cliente).
 12. Se popup "Protocolo em atendimento" com texto "Voce ja possui o protocolo XXXXXXXXXX do tipo Venda em atendimento"
@@ -142,13 +143,14 @@ REGRAS:
     ACAO: Tentar selecionar "SAO PAULO" no dropdown SELECT. Se nao encontrar a opcao,
     DESISTIR do cliente e seguir para o proximo.
     REGRA: "ele tenta achar SAO PAULO caso nao consiga desiste e segue a vida."
-15. Se tela "Identificacao do Cliente" com campo "Banco Destino" mostrando valor DIFERENTE de 318
-    (ex: 237 = Bradesco, 341 = Itau, qualquer valor != 318) mesmo que NAO esteja vermelho →
-    screen_type = "client_data", notes = "banco_destino_valor_errado",
-    suggested_action = "fill_banco_destino_318".
-    ACAO: SOBRESCREVER com 318. BANCO DESTINO EH SEMPRE 318, SEMPRE!
-    O campo pode ter sido pre-preenchido pelo portal com outro banco (ex: 237).
-    Nao importa se esta vermelho ou nao — o valor DEVE ser 318.""",
+15. Se tela "Identificacao do Cliente" com campo "Banco Destino" mostrando QUALQUER valor preenchido
+    (ex: 237 = Bradesco, 341 = Itau, 318 = BMG, qualquer codigo) →
+    screen_type = "client_data", notes = "banco_destino_ja_preenchido",
+    suggested_action = "click_simular".
+    REGRA SERGIO ATUALIZADA: "quando o Banco destino vem preenchido com qualquer codigo,
+    ele ja deve clicar em simular". NAO MEXER no valor! NAO sobrescrever!
+    O campo pode ter sido pre-preenchido pelo portal — RESPEITAR.
+    SO preencher com 318 se o campo estiver VAZIO.""",
 
     "extract_products": """Analise esta tela de "Simulacao completa" do portal BMG.
 

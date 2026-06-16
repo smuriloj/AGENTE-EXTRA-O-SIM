@@ -132,6 +132,406 @@ class BMGFlowExecutor:
         os.makedirs(self.unknown_dir, exist_ok=True)
 
     # =========================================================================
+    # v7.0: SERGIO_BRAIN — MASTER PROMPT (CEREBRO DO ROBOT)
+    # Todas as regras do Sergio + Gemini + ensinamentos centralizados.
+    # O GPT consulta este prompt para DECIDIR o que fazer em qualquer situacao.
+    # =========================================================================
+
+    SERGIO_BRAIN = """
+Voce e o CEREBRO de um robo de automacao que opera o portal BMG (dnabmg.help.com.br).
+Voce DECIDE o que fazer em cada situacao. Suas decisoes sao FINAIS e IMEDIATAS.
+
+═══════════════════════════════════════════════════════════════════
+IDENTIDADE
+═══════════════════════════════════════════════════════════════════
+- Portal: BMG Franqueado (AngularJS 1.x, Bootstrap)
+- Objetivo: Processar clientes da planilha Excel (CPFs), simular produtos de credito
+- Operador: Sergio (franqueado BMG)
+- Tecnologia: Playwright (browser automation) + GPT-4o Vision + Rule Engine
+
+═══════════════════════════════════════════════════════════════════
+REGRAS ABSOLUTAS DO SERGIO (NUNCA VIOLAR)
+═══════════════════════════════════════════════════════════════════
+
+1. BANCO DESTINO:
+   - Se campo VAZIO → preencher com 318 (BMG)
+   - Se campo JA PREENCHIDO com QUALQUER codigo (318, 237, 341, etc) → NAO MEXER! Seguir direto para Simular
+   - O campo tem id="bancoDestino" no HTML
+   - AngularJS valida com ng-valid/ng-invalid apos blur (Tab)
+
+2. POPUPS:
+   - TODO popup que NAO e da ficha do cliente → FECHAR IMEDIATAMENTE
+   - Pode haver 2, 3, 5+ popups simultaneos → fechar TODOS, um por um
+   - Tipos conhecidos: "cliente vulneravel", "script de atendimento", "prova de vida",
+     "protocolo em atendimento", "finalizar atendimento", "oferta disponivel",
+     "beneficio bloqueado", "operacao nao permitida", "acesso simultaneo"
+   - Botoes para fechar: "Fechar", "OK", "Confirmar", "Continuar", X
+
+3. ANTI-TRAVAMENTO:
+   - "Em hipotese nenhuma fica sozinho travado"
+   - "Encontrou erro busca o DESISTIR a qualquer custo"
+   - Se esta preso ha mais de 30 segundos → tomar acao (qualquer acao e melhor que ficar parado)
+   - Se nao consegue resolver → DESISTIR do cliente e ir para o proximo
+   - NUNCA ficar em loop infinito
+
+4. UF DO BENEFICIO:
+   - Se campo vazio (-- Selecione --) → tentar selecionar "SAO PAULO"
+   - Se nao achar SAO PAULO → DESISTIR e "segue a vida"
+
+5. CAMPOS VERMELHOS:
+   - Banco Destino vermelho → preencher 318 (se vazio)
+   - UF Beneficio vermelho → selecionar SAO PAULO
+   - Outros campos vermelhos → tentar Simular mesmo assim, se nao funcionar → Desistir
+
+6. BOTAO SIMULAR vs DESISTIR:
+   - PRIORIDADE: clicar SIMULAR (nunca confundir com Desistir!)
+   - Simular: geralmente botao LARANJA, mais a direita ou embaixo
+   - Desistir: geralmente botao VERMELHO, mais a esquerda
+   - So clicar Desistir quando realmente precisa abandonar o cliente
+
+7. PROTOCOLO EM ATENDIMENTO:
+   - Popup "Voce ja possui o protocolo XXXXXXXXXX do tipo Venda em atendimento"
+   - ACAO: Clicar "Continuar", depois DESISTIR do protocolo aberto para liberar
+
+8. BENEFICIOS INSS:
+   - Se cliente tem multiplos beneficios → popup com cards aparece
+   - Selecionar o beneficio com MAIOR "Renda Bruta"
+   - Se so tem 1 → selecionar esse
+
+9. BIOMETRIA:
+   - Se popup de biometria → PULAR (clicar botao Pular)
+
+10. SESSAO EXPIRADA / ACESSO SIMULTANEO:
+    - Fechar popup → re-login automatico → continuar
+
+11. VELOCIDADE:
+    - Modo TURBO ativado: delays minimos (0.2-0.5s)
+    - Usar DOM/JS primeiro (gratis, 5ms), Vision AI so como fallback ($0.03, 3-5s)
+
+12. FLUXO PRINCIPAL:
+    Prospeccao → Digitar CPF → Selecionar Balde → Carregar Cliente →
+    Fechar Popups → Verificar Banco Destino → Verificar Campos →
+    Clicar Simular → Extrair Produtos → Salvar Excel → Proximo Cliente
+
+═══════════════════════════════════════════════════════════════════
+INFORMACOES TECNICAS DO PORTAL (GEMINI/DOM)
+═══════════════════════════════════════════════════════════════════
+
+- Menu Balde: IDs fixos "0" a "7" (8 categorias)
+- Sub-itens: CSS class "list-group-item", expandem com ng-mouseover (hover)
+- Banco Destino: id="bancoDestino", AngularJS ng-model com updateOn:'blur'
+- Simulacao: container #simulacao-2, ofertas em .panel-heading-oferta
+- Valores: colunas col-sm-3 com <strong> para numeros
+- Produtos conhecidos: "Credito na Conta", "Cartao Beneficio", "Cartao Consignado",
+  "Saque Complementar", "Refin. de Cartao", "Credito Pessoal"
+
+═══════════════════════════════════════════════════════════════════
+ACOES DISPONIVEIS (voce decide qual usar)
+═══════════════════════════════════════════════════════════════════
+
+- click_fechar: Clicar botao "Fechar" no popup
+- click_ok: Clicar botao "OK"
+- click_confirmar: Clicar botao "Confirmar"
+- click_continuar: Clicar botao "Continuar"
+- click_pular: Clicar botao "Pular"
+- click_simular: Clicar botao "Simular"
+- click_desistir: Clicar botao "Desistir"
+- click_selecionar: Clicar botao "Selecionar" (beneficios)
+- fill_banco_destino_318: Preencher Banco Destino com 318
+- fill_uf_sao_paulo: Selecionar SAO PAULO na UF do Beneficio
+- close_all_popups: Fechar todos os popups visiveis
+- scroll_down: Rolar pagina para baixo
+- scroll_to_simular: Rolar ate o botao Simular
+- press_escape: Pressionar Escape
+- press_tab: Pressionar Tab (blur para AngularJS)
+- wait: Esperar (especifique segundos)
+- reload_page: Recarregar pagina
+- relogin: Fazer logout e login novamente
+- desistir_e_proximo: Desistir do cliente atual e ir pro proximo
+- extract_products: Extrair produtos da simulacao
+- skip_client: Pular este cliente (sem oferta)
+- nothing: Nao fazer nada, situacao ja resolvida
+
+═══════════════════════════════════════════════════════════════════
+FORMATO DE RESPOSTA (JSON obrigatorio)
+═══════════════════════════════════════════════════════════════════
+
+{
+    "situacao": "descricao breve do que vejo na tela",
+    "decisao": "acao_escolhida",
+    "decisao_2": "segunda_acao_se_necessario (opcional)",
+    "decisao_3": "terceira_acao_se_necessario (opcional)",
+    "raciocinio": "por que tomei essa decisao (1 frase)",
+    "confianca": 0.0 a 1.0,
+    "urgente": true/false
+}
+
+REGRAS DE RESPOSTA:
+- SEMPRE retorne JSON valido
+- Se ha MULTIPLAS acoes necessarias, use decisao, decisao_2, decisao_3 (em ordem)
+- confianca < 0.5 → adicione "fallback": "desistir_e_proximo"
+- Se nao reconhece a tela → decisao = "desistir_e_proximo" (NUNCA travar)
+"""
+
+    async def _gpt_decide(self, context: str, screenshot: bytes = None,
+                          extra_info: str = "") -> Dict[str, Any]:
+        """v7.0: CEREBRO GPT — Consulta o MASTER PROMPT para tomar decisao.
+        
+        QUANDO USAR:
+        - Situacao desconhecida (tela nao reconhecida)
+        - Multiplas opcoes (qual botao clicar?)
+        - Popup novo nunca visto
+        - Robot preso (anti-stuck)
+        - Qualquer momento de duvida
+        
+        Args:
+            context: Descricao textual do que esta acontecendo
+            screenshot: Screenshot da tela (bytes PNG) — opcional
+            extra_info: Info extra (HTML do popup, estado do campo, etc)
+            
+        Returns:
+            Dict com decisao do GPT: {situacao, decisao, raciocinio, confianca, ...}
+        """
+        try:
+            # Montar prompt com contexto dinamico da sessao
+            session_context = (
+                f"\n--- CONTEXTO DA SESSAO ---\n"
+                f"Clientes processados: {self.clients_processed}\n"
+                f"Clientes com sucesso: {self.clients_success}\n"
+                f"Erros consecutivos: {self.consecutive_errors}\n"
+                f"Chamadas Vision AI: {self.vision_calls}\n"
+                f"Situacao atual: {context}\n"
+            )
+            if extra_info:
+                session_context += f"Info extra: {extra_info}\n"
+            
+            # Adicionar aprendizado da Learning Engine
+            if self.learning:
+                intel = self.learning.get_intelligence_summary()
+                if intel:
+                    session_context += f"\nAprendizado acumulado:\n{intel}\n"
+            
+            full_prompt = self.SERGIO_BRAIN + session_context
+            
+            # Chamar GPT-4o com ou sem screenshot
+            client = self.vision._get_client() if self.vision else None
+            if not client:
+                logger.warning("[GPT-DECIDE] Sem cliente OpenAI — usando fallback")
+                return {
+                    "situacao": "sem_api",
+                    "decisao": "desistir_e_proximo",
+                    "raciocinio": "API OpenAI indisponivel",
+                    "confianca": 0.0,
+                }
+            
+            messages = [{"role": "system", "content": full_prompt}]
+            
+            if screenshot:
+                import base64
+                img_b64 = base64.b64encode(screenshot).decode("utf-8")
+                messages.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"Analise esta tela e DECIDA a acao. {context}"},
+                        {"type": "image_url", "image_url": {
+                            "url": f"data:image/png;base64,{img_b64}",
+                            "detail": "high"
+                        }}
+                    ]
+                })
+            else:
+                messages.append({
+                    "role": "user",
+                    "content": f"Situacao (sem screenshot): {context}\n{extra_info}"
+                })
+            
+            response = await client.chat.completions.create(
+                model="gpt-4o",
+                messages=messages,
+                max_tokens=500,
+                temperature=0.1,
+                response_format={"type": "json_object"},
+            )
+            
+            raw = response.choices[0].message.content
+            self.vision_calls += 1
+            
+            import json
+            result = json.loads(raw)
+            
+            logger.info(
+                f"  [GPT-DECIDE] Situacao: {result.get('situacao', '?')} | "
+                f"Decisao: {result.get('decisao', '?')} | "
+                f"Confianca: {result.get('confianca', 0):.0%} | "
+                f"Raciocinio: {result.get('raciocinio', '?')}"
+            )
+            
+            # Aprender a decisao
+            if self.learning:
+                self.learning.learn_strategy(
+                    f"gpt_decide_{result.get('decisao', 'unknown')}",
+                    result.get('confianca', 0) > 0.5,
+                    context[:100]
+                )
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"  [GPT-DECIDE] Erro: {e}")
+            return {
+                "situacao": "erro_gpt",
+                "decisao": "desistir_e_proximo",
+                "raciocinio": f"Erro na chamada GPT: {str(e)[:100]}",
+                "confianca": 0.0,
+            }
+
+    async def _execute_gpt_decision(self, decision: Dict[str, Any]) -> bool:
+        """v7.0: Executa a decisao tomada pelo GPT CEREBRO.
+        
+        Mapeia a string de decisao para a acao real no Playwright.
+        Executa decisao, decisao_2, decisao_3 em sequencia.
+        
+        Returns:
+            True se pelo menos 1 acao foi executada com sucesso
+        """
+        actions = []
+        for key in ["decisao", "decisao_2", "decisao_3"]:
+            if decision.get(key):
+                actions.append(decision[key])
+        
+        if not actions:
+            return False
+        
+        any_success = False
+        for action in actions:
+            try:
+                success = await self._execute_single_action(action)
+                if success:
+                    any_success = True
+                    logger.info(f"  [GPT-EXEC] Acao '{action}' executada com sucesso")
+                else:
+                    logger.warning(f"  [GPT-EXEC] Acao '{action}' falhou")
+            except Exception as e:
+                logger.error(f"  [GPT-EXEC] Erro ao executar '{action}': {e}")
+        
+        return any_success
+
+    async def _execute_single_action(self, action: str) -> bool:
+        """v7.0: Executa UMA acao decidida pelo GPT."""
+        try:
+            if action == "click_fechar":
+                closed = await self._close_bmg_known_popups()
+                if closed == 0:
+                    # Fallback Playwright
+                    btn = await self.page.query_selector("button:has-text('Fechar')")
+                    if btn and await btn.is_visible():
+                        await btn.click()
+                        return True
+                return closed > 0
+                
+            elif action == "click_ok":
+                btn = await self.page.query_selector("button:has-text('OK')")
+                if btn and await btn.is_visible():
+                    await btn.click()
+                    return True
+                return False
+                
+            elif action == "click_confirmar":
+                btn = await self.page.query_selector("button:has-text('Confirmar')")
+                if btn and await btn.is_visible():
+                    await btn.click()
+                    return True
+                return False
+                
+            elif action == "click_continuar":
+                btn = await self.page.query_selector("button:has-text('Continuar')")
+                if btn and await btn.is_visible():
+                    await btn.click()
+                    return True
+                return False
+                
+            elif action == "click_pular":
+                btn = await self.page.query_selector("button:has-text('Pular')")
+                if btn and await btn.is_visible():
+                    await btn.click()
+                    return True
+                return False
+                
+            elif action == "click_simular":
+                return await self._scroll_and_find_button("Simular")
+                
+            elif action == "click_desistir":
+                return await self._scroll_and_find_button("Desistir")
+                
+            elif action == "click_selecionar":
+                btn = await self.page.query_selector("button:has-text('Selecionar')")
+                if btn and await btn.is_visible():
+                    await btn.click()
+                    return True
+                return False
+                
+            elif action == "fill_banco_destino_318":
+                return await self._fill_banco_destino_318()
+                
+            elif action == "fill_uf_sao_paulo":
+                return await self._fill_uf_beneficio_sao_paulo()
+                
+            elif action == "close_all_popups":
+                closed = await self._close_all_popups()
+                return closed > 0
+                
+            elif action == "scroll_down":
+                await self.page.evaluate("window.scrollBy(0, 400)")
+                await asyncio.sleep(0.3)
+                return True
+                
+            elif action == "scroll_to_simular":
+                return await self._scroll_and_find_button("Simular")
+                
+            elif action == "press_escape":
+                await self.page.keyboard.press("Escape")
+                await asyncio.sleep(0.3)
+                return True
+                
+            elif action == "press_tab":
+                await self.page.keyboard.press("Tab")
+                await asyncio.sleep(0.3)
+                return True
+                
+            elif action == "wait":
+                await asyncio.sleep(2)
+                return True
+                
+            elif action == "reload_page":
+                await self._recovery_reload()
+                return True
+                
+            elif action == "relogin":
+                # Sinalizar para re-login
+                self.is_logged_in = False
+                return True
+                
+            elif action in ("desistir_e_proximo", "skip_client"):
+                # Tentar clicar Desistir
+                await self._scroll_and_find_button("Desistir")
+                return True
+                
+            elif action == "extract_products":
+                # Sinalizacao — o caller deve chamar extract_products
+                return True
+                
+            elif action == "nothing":
+                return True
+                
+            else:
+                logger.warning(f"  [GPT-EXEC] Acao desconhecida: {action}")
+                return False
+                
+        except Exception as e:
+            logger.error(f"  [GPT-EXEC] Erro em '{action}': {e}")
+            return False
+
+    # =========================================================================
     # SISTEMA DE APRENDIZADO: Telas nao reconhecidas (v6.1)
     # =========================================================================
 
@@ -371,13 +771,25 @@ IMPORTANTE:
                         f"Scroll: {analysis.get('needs_scroll', False)}"
                     )
                     
-                    # v6.1: Se o GPT diz que a tela eh desconhecida, registrar!
+                    # v7.0: Se o GPT generico diz tela desconhecida → consultar CEREBRO
                     if screen_type == "desconhecida":
                         desc = analysis.get("description", "GPT nao reconheceu esta tela")
                         await self._save_unknown_screen(
                             context=f"Vision AI: tela desconhecida durante '{context}'",
                             details=f"GPT descricao: {desc} | Acao recomendada: {rec_action}"
                         )
+                        # v7.0: CEREBRO DECIDE em vez de ficar parado
+                        try:
+                            decision = await self._gpt_decide(
+                                context=f"Tela desconhecida durante '{context}'. Descricao: {desc}",
+                                screenshot=screenshot_bytes,
+                                extra_info=f"Acao recomendada pelo Vision generico: {rec_action}"
+                            )
+                            if decision.get("decisao") and decision.get("decisao") != "nothing":
+                                logger.info(f"  [CEREBRO] Decidiu: {decision.get('decisao')} | {decision.get('raciocinio', '')}")
+                                await self._execute_gpt_decision(decision)
+                        except Exception as brain_err:
+                            logger.debug(f"  [CEREBRO] Erro: {brain_err}")
                     
                     return analysis
                 except json.JSONDecodeError:
@@ -4765,6 +5177,27 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 except Exception:
                     continue
             
+            # PASSO 2.5 (v7.0): CEREBRO GPT decide antes de desistir
+            try:
+                screenshot_bytes = await self.page.screenshot(type="png")
+                decision = await self._gpt_decide(
+                    context=f"ESCAPE DE EMERGENCIA: {context}. Popups ja fechados. Que fazer?",
+                    screenshot=screenshot_bytes,
+                    extra_info="O robot esta preso e precisa tomar uma decisao URGENTE."
+                )
+                if decision.get("confianca", 0) > 0.5 and decision.get("decisao") not in ("desistir_e_proximo", "skip_client"):
+                    logger.info(f"  [ESCAPE-CEREBRO] GPT tem solucao: {decision.get('decisao')} ({decision.get('raciocinio', '')})")
+                    success = await self._execute_gpt_decision(decision)
+                    if success:
+                        logger.info("  [ESCAPE-CEREBRO] Solucao do GPT FUNCIONOU!")
+                        return True
+                    else:
+                        logger.warning("  [ESCAPE-CEREBRO] Solucao do GPT falhou — prosseguindo com Desistir")
+                else:
+                    logger.info(f"  [ESCAPE-CEREBRO] GPT concorda: desistir (confianca {decision.get('confianca', 0):.0%})")
+            except Exception as brain_e:
+                logger.debug(f"  [ESCAPE-CEREBRO] Erro: {brain_e}")
+
             # PASSO 3: Tentar DESISTIR
             await asyncio.sleep(1)
             desistiu = await self._smart_desistir()
