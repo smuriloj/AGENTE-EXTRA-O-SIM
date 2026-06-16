@@ -5295,182 +5295,384 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
     async def _fill_banco_destino_318(self) -> bool:
         """Preenche o campo 'Banco Destino' com 318 e ESPERA ng-valid.
         
-        v6.9 REESCRITO TOTAL: Usa id='bancoDestino' DIRETO (confirmado Gemini).
+        v7.0 REESCRITO: 4 estrategias escalonadas para vencer AngularJS.
         
-        PULO DO GATO (Gemini):
-        - O campo usa updateOn: 'blur' — precisa Tab para Angular validar
-        - Esperar classe mudar de ng-invalid para ng-valid ANTES de Simular
-        - document.getElementById('bancoDestino') — ID fixo, 100% confiavel
+        DIAGNOSTICO DO HTML (screenshot Sergio):
+          class="form-control ng-pristine ng-invalid ng-invalid-required ng-touched"
+          ng-model="beneficio.bancoDestino.id"
+          ng-change="buscarBancoCodigo('D', true)"
+          ng-model-options="{ updateOn: 'blur' }"
+        
+        PROBLEMA RAIZ (v6.9): O JS anterior fazia inp.value = '318' + dispatchEvent('input')
+        mas AngularJS 1.x NAO reage a eventos nativos DOM — ele precisa do $scope.$apply().
+        O ng-pristine na screenshot PROVA que Angular nunca reconheceu a alteracao.
+        
+        SOLUCAO v7.0 — 4 estrategias escalonadas:
+          EST.1: Angular $scope injection (forcar ngModel via angular.element)
+          EST.2: Playwright .fill() + .type() (simula digitacao real)
+          EST.3: Playwright .click() + keyboard.type() (mais humano)
+          EST.4: Triple click + selectAll + type (nuclear)
+        
+        Apos CADA estrategia: Tab (blur) + polling ng-valid (20x250ms = 5s)
         
         REGRA ABSOLUTA: BANCO DESTINO EH SEMPRE 318, SEMPRE!
         """
         try:
-            logger.info("    [v6.9] Preenchendo #bancoDestino com 318 (ID direto)...")
+            logger.info("    [v7.0] Preenchendo #bancoDestino com 318...")
             
-            # ============================================================
-            # ESTRATEGIA 1: getElementById DIRETO — ultra rapido e confiavel
-            # ============================================================
-            filled = await self.page.evaluate("""
-            () => {
-                // DIRETO pelo ID fixo
-                const inp = document.getElementById('bancoDestino');
-                if (!inp) return { found: false, method: 'getElementById_failed' };
-                
-                // Limpar e preencher
-                inp.focus();
-                inp.dispatchEvent(new Event('focus', { bubbles: true }));
-                
-                // Limpar valor atual
-                inp.value = '';
-                inp.dispatchEvent(new Event('input', { bubbles: true }));
-                
-                // Digitar 318 char a char (Angular precisa dos eventos)
-                for (const ch of '318') {
-                    inp.value += ch;
-                    inp.dispatchEvent(new Event('input', { bubbles: true }));
-                    inp.dispatchEvent(new KeyboardEvent('keydown', { key: ch, keyCode: ch.charCodeAt(0), bubbles: true }));
-                    inp.dispatchEvent(new KeyboardEvent('keypress', { key: ch, charCode: ch.charCodeAt(0), bubbles: true }));
-                    inp.dispatchEvent(new KeyboardEvent('keyup', { key: ch, keyCode: ch.charCodeAt(0), bubbles: true }));
-                }
-                
-                // Disparar change para Angular processar
-                inp.dispatchEvent(new Event('change', { bubbles: true }));
-                
-                // Extra: forcar ngModel se existir
-                const ngModel = inp.getAttribute('ng-model');
-                if (ngModel) {
-                    inp.dispatchEvent(new Event('input', { bubbles: true }));
-                    inp.dispatchEvent(new Event('change', { bubbles: true }));
-                }
-                
-                return { 
-                    found: true, method: 'getElementById', 
-                    value: inp.value, id: inp.id,
-                    classesPre: inp.className
-                };
-            }
-            """)
+            strategies_tried = []
             
-            if filled and filled.get("found"):
-                logger.info(f"    Preenchido via {filled.get('method')}: value='{filled.get('value')}' classes='{filled.get('classesPre', '')[:50]}'")
-            else:
+            for strategy_num in range(1, 5):
+                
                 # ============================================================
-                # FALLBACK: Playwright — usar seletor #bancoDestino direto
+                # ESTRATEGIA 1: Angular $scope injection
+                # Forca o AngularJS a reconhecer o valor via angular.element()
+                # Isso muda ng-pristine → ng-dirty e dispara ng-change
                 # ============================================================
-                logger.info(f"    getElementById falhou — Playwright #bancoDestino...")
-                try:
-                    element = await self.page.query_selector("#bancoDestino")
-                    if element and await element.is_visible():
-                        await element.click()
-                        await asyncio.sleep(0.1)
-                        await element.fill("")
-                        await element.type("318", delay=30)
-                        logger.info("    Preenchido via Playwright #bancoDestino")
-                    else:
-                        # Fallback por variantes
-                        for sel in ["input[id*='bancoDest']", "input[name*='bancoDest']"]:
-                            try:
-                                el2 = await self.page.query_selector(sel)
-                                if el2 and await el2.is_visible():
-                                    await el2.click()
-                                    await asyncio.sleep(0.1)
-                                    await el2.fill("")
-                                    await el2.type("318", delay=30)
-                                    logger.info(f"    Preenchido via Playwright: {sel}")
-                                    break
-                            except Exception:
-                                continue
-                        else:
-                            logger.error("    NAO encontrou #bancoDestino!")
-                            return False
-                except Exception as pw_err:
-                    logger.error(f"    Playwright falhou: {pw_err}")
-                    return False
-            
-            # ============================================================
-            # PULO DO GATO: Tab para acionar blur + ESPERAR ng-valid
-            # O campo usa updateOn: 'blur' — Angular SO valida apos perder foco
-            # ============================================================
-            logger.info("    Acionando Tab (blur) — esperando Angular validar (ng-invalid → ng-valid)...")
-            
-            try:
-                await self.page.keyboard.press("Tab")
-            except Exception:
-                pass
-            
-            # Esperar ng-valid com polling rapido (max 3s)
-            ng_valid = False
-            for wait_i in range(15):  # 15 x 200ms = 3s max
-                await asyncio.sleep(0.2)
-                check = await self.page.evaluate("""
-                () => {
-                    const inp = document.getElementById('bancoDestino');
-                    if (!inp) return { exists: false };
-                    const classes = inp.className || '';
+                if strategy_num == 1:
+                    logger.info("    [EST.1] Angular $scope injection...")
+                    strategies_tried.append("angular_scope")
                     
-                    // Verificar campo Nome ao lado (indica API retornou nome do banco)
-                    let nomeBanco = '';
-                    let p = inp.parentElement;
-                    for (let i = 0; i < 5 && p; i++) {
-                        const nomeInput = p.querySelector('input[disabled], input[readonly]');
-                        if (nomeInput && nomeInput !== inp && nomeInput.value.length > 0) {
-                            nomeBanco = nomeInput.value;
-                            break;
-                        }
-                        p = p.parentElement;
+                    fill_result = await self.page.evaluate("""
+                    () => {
+                        const inp = document.getElementById('bancoDestino');
+                        if (!inp) return { found: false, reason: 'getElementById falhou' };
+                        
+                        // Passo 1: Limpar e setar valor no DOM
+                        inp.focus();
+                        inp.value = '318';
+                        
+                        // Passo 2: ANGULAR INJECTION — o segredo!
+                        // angular.element(inp).val('318').triggerHandler('input')
+                        // Isso forca o $scope a atualizar o ng-model
+                        let angularUsed = false;
+                        try {
+                            if (window.angular) {
+                                const ngEl = angular.element(inp);
+                                const scope = ngEl.scope();
+                                const ngModel = ngEl.controller('ngModel');
+                                
+                                if (ngModel) {
+                                    // Forcar viewValue + modelValue via ngModel controller
+                                    ngModel.$setViewValue('318');
+                                    ngModel.$commitViewValue();
+                                    ngModel.$setDirty();
+                                    ngModel.$setTouched();
+                                    ngModel.$validate();
+                                    angularUsed = true;
+                                } else if (scope) {
+                                    // Fallback: setar direto no scope
+                                    // ng-model="beneficio.bancoDestino.id"
+                                    try {
+                                        scope.$apply(function() {
+                                            scope.beneficio = scope.beneficio || {};
+                                            scope.beneficio.bancoDestino = scope.beneficio.bancoDestino || {};
+                                            scope.beneficio.bancoDestino.id = '318';
+                                        });
+                                        angularUsed = true;
+                                    } catch(e) {
+                                        // $apply pode dar erro se ja em $digest
+                                        try {
+                                            scope.beneficio.bancoDestino.id = '318';
+                                            scope.$digest();
+                                            angularUsed = true;
+                                        } catch(e2) {}
+                                    }
+                                }
+                                
+                                // Disparar ng-change manualmente: buscarBancoCodigo('D', true)
+                                if (scope && typeof scope.buscarBancoCodigo === 'function') {
+                                    try {
+                                        scope.$apply(function() {
+                                            scope.buscarBancoCodigo('D', true);
+                                        });
+                                    } catch(e) {
+                                        try { scope.buscarBancoCodigo('D', true); } catch(e2) {}
+                                    }
+                                }
+                            }
+                        } catch(e) { /* angular nao disponivel */ }
+                        
+                        // Passo 3: Disparar eventos nativos tambem (belt and suspenders)
+                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                        inp.dispatchEvent(new Event('change', { bubbles: true }));
+                        inp.dispatchEvent(new Event('blur', { bubbles: true }));
+                        
+                        return {
+                            found: true,
+                            method: angularUsed ? 'angular_scope_injection' : 'dom_events_only',
+                            value: inp.value,
+                            classes: inp.className.substring(0, 100),
+                            angularUsed: angularUsed
+                        };
                     }
+                    """)
                     
-                    return {
-                        exists: true,
-                        value: inp.value,
-                        ngValid: classes.includes('ng-valid'),
-                        ngInvalid: classes.includes('ng-invalid'),
-                        ngDirty: classes.includes('ng-dirty'),
-                        nomeBanco: nomeBanco,
-                        classes: classes.substring(0, 80)
-                    };
-                }
-                """)
+                    if fill_result and fill_result.get("found"):
+                        logger.info(
+                            f"    EST.1: method={fill_result.get('method')} | "
+                            f"value='{fill_result.get('value')}' | "
+                            f"angular={fill_result.get('angularUsed')}"
+                        )
                 
-                if check and check.get("ngValid") and not check.get("ngInvalid"):
-                    ng_valid = True
-                    nome = check.get("nomeBanco", "")
-                    logger.info(f"    ng-valid CONFIRMADO em {(wait_i + 1) * 200}ms! Banco: {nome or '318'}")
-                    break
+                # ============================================================
+                # ESTRATEGIA 2: Playwright .fill() — simula digitacao nativa
+                # Playwright internamente faz: focus + selectAll + input events
+                # Isso pode ser suficiente para AngularJS pegar o valor no blur
+                # ============================================================
+                elif strategy_num == 2:
+                    logger.info("    [EST.2] Playwright fill() + type()...")
+                    strategies_tried.append("playwright_fill")
+                    
+                    try:
+                        element = await self.page.query_selector("#bancoDestino")
+                        if element and await element.is_visible():
+                            # .fill() faz clear + set value + dispatch input/change
+                            await element.fill("")
+                            await asyncio.sleep(0.1)
+                            # .type() simula teclas reais uma por uma
+                            await element.type("318", delay=50)
+                            logger.info("    EST.2: Playwright fill+type OK")
+                        else:
+                            logger.info("    EST.2: #bancoDestino nao visivel")
+                    except Exception as e:
+                        logger.info(f"    EST.2: falhou: {e}")
                 
-                # Se Nome do banco apareceu, tambem eh sinal de sucesso
-                if check and check.get("nomeBanco"):
-                    ng_valid = True
-                    logger.info(f"    Nome banco detectado: '{check['nomeBanco']}' em {(wait_i + 1) * 200}ms!")
-                    break
-            
-            if not ng_valid:
-                # Tentar blur + Enter extra como ultimo recurso
-                logger.warning("    ng-valid NAO confirmado em 3s — tentando Enter + blur extra...")
+                # ============================================================
+                # ESTRATEGIA 3: Click fisico + keyboard real
+                # Mais "humano" — click no campo, selectAll, delete, type
+                # ============================================================
+                elif strategy_num == 3:
+                    logger.info("    [EST.3] Click fisico + keyboard.type()...")
+                    strategies_tried.append("click_keyboard")
+                    
+                    try:
+                        element = await self.page.query_selector("#bancoDestino")
+                        if element and await element.is_visible():
+                            # Click fisico no campo
+                            await element.click()
+                            await asyncio.sleep(0.2)
+                            # Ctrl+A para selecionar tudo
+                            await self.page.keyboard.press("Control+a")
+                            await asyncio.sleep(0.05)
+                            # Delete para limpar
+                            await self.page.keyboard.press("Delete")
+                            await asyncio.sleep(0.05)
+                            # Digitar 318 via keyboard real
+                            await self.page.keyboard.type("318", delay=60)
+                            logger.info("    EST.3: Click + keyboard OK")
+                        else:
+                            logger.info("    EST.3: #bancoDestino nao visivel")
+                    except Exception as e:
+                        logger.info(f"    EST.3: falhou: {e}")
+                
+                # ============================================================
+                # ESTRATEGIA 4: Nuclear — triple-click + preencher + todos eventos
+                # ============================================================
+                elif strategy_num == 4:
+                    logger.info("    [EST.4] Triple-click nuclear + todos eventos...")
+                    strategies_tried.append("nuclear_triple_click")
+                    
+                    try:
+                        element = await self.page.query_selector("#bancoDestino")
+                        if element and await element.is_visible():
+                            # Triple click seleciona todo texto
+                            await element.click(click_count=3)
+                            await asyncio.sleep(0.2)
+                            # Type sobrescreve seleção
+                            await self.page.keyboard.type("318", delay=80)
+                            await asyncio.sleep(0.1)
+                            
+                            # Forcar TODOS os eventos possiveis
+                            await self.page.evaluate("""
+                            () => {
+                                const inp = document.getElementById('bancoDestino');
+                                if (!inp) return;
+                                // Belt and suspenders: todos eventos
+                                ['input', 'change', 'keyup', 'blur'].forEach(evt => {
+                                    inp.dispatchEvent(new Event(evt, { bubbles: true }));
+                                });
+                                // Angular triggerHandler
+                                try {
+                                    if (window.angular) {
+                                        angular.element(inp).triggerHandler('input');
+                                        angular.element(inp).triggerHandler('change');
+                                        angular.element(inp).triggerHandler('blur');
+                                    }
+                                } catch(e) {}
+                            }
+                            """)
+                            logger.info("    EST.4: Nuclear triple-click OK")
+                        else:
+                            logger.info("    EST.4: #bancoDestino nao visivel")
+                    except Exception as e:
+                        logger.info(f"    EST.4: falhou: {e}")
+                
+                # ============================================================
+                # APOS CADA ESTRATEGIA: Tab (blur) + polling ng-valid
+                # updateOn: 'blur' → Angular le inp.value SOMENTE no blur
+                # Apos blur → ng-change dispara buscarBancoCodigo('D', true)
+                # Apos API retornar → ng-invalid vira ng-valid
+                # ============================================================
+                logger.info(f"    Tab (blur) apos EST.{strategy_num}...")
+                
                 try:
-                    await self.page.evaluate("document.getElementById('bancoDestino') && document.getElementById('bancoDestino').blur()")
-                    await asyncio.sleep(0.3)
-                    await self.page.keyboard.press("Enter")
-                    await asyncio.sleep(0.5)
+                    # Tab para tirar foco (dispara blur → Angular le value)
                     await self.page.keyboard.press("Tab")
-                    await asyncio.sleep(1)
                 except Exception:
                     pass
                 
-                # Verificar mais uma vez
-                final_check = await self.page.evaluate("""
-                () => {
-                    const inp = document.getElementById('bancoDestino');
-                    return inp ? { value: inp.value, valid: (inp.className || '').includes('ng-valid') } : null;
-                }
+                await asyncio.sleep(0.5)  # Dar tempo pro blur propagar
+                
+                # Polling ng-valid (20x250ms = 5s max)
+                ng_valid = False
+                for wait_i in range(20):
+                    await asyncio.sleep(0.25)
+                    check = await self.page.evaluate("""
+                    () => {
+                        const inp = document.getElementById('bancoDestino');
+                        if (!inp) return { exists: false };
+                        const classes = inp.className || '';
+                        
+                        // Verificar campo Nome ao lado (API retornou nome do banco)
+                        let nomeBanco = '';
+                        let p = inp.parentElement;
+                        for (let i = 0; i < 6 && p; i++) {
+                            const inputs = p.querySelectorAll('input');
+                            for (const other of inputs) {
+                                if (other !== inp && other.value && other.value.length > 2 
+                                    && other.id !== 'bancoOrigem' && other.id !== inp.id) {
+                                    nomeBanco = other.value;
+                                    break;
+                                }
+                            }
+                            if (nomeBanco) break;
+                            p = p.parentElement;
+                        }
+                        
+                        return {
+                            exists: true,
+                            value: inp.value,
+                            ngValid: classes.includes('ng-valid'),
+                            ngInvalid: classes.includes('ng-invalid'),
+                            ngDirty: classes.includes('ng-dirty'),
+                            ngPristine: classes.includes('ng-pristine'),
+                            nomeBanco: nomeBanco,
+                            classes: classes.substring(0, 100)
+                        };
+                    }
+                    """)
+                    
+                    if not check or not check.get("exists"):
+                        continue
+                    
+                    # SUCESSO: ng-valid confirmado
+                    if check.get("ngValid") and not check.get("ngInvalid"):
+                        ng_valid = True
+                        nome = check.get("nomeBanco", "")
+                        logger.info(
+                            f"    EST.{strategy_num} SUCESSO! ng-valid em {(wait_i + 1) * 250}ms | "
+                            f"value='{check.get('value')}' | banco='{nome}' | "
+                            f"dirty={check.get('ngDirty')}"
+                        )
+                        break
+                    
+                    # SUCESSO parcial: Nome do banco preenchido (API retornou)
+                    if check.get("nomeBanco") and check.get("value") == "318":
+                        ng_valid = True
+                        logger.info(
+                            f"    EST.{strategy_num} SUCESSO (via nomeBanco)! "
+                            f"'{check['nomeBanco']}' em {(wait_i + 1) * 250}ms"
+                        )
+                        break
+                    
+                    # DEBUG: log progresso a cada 1s
+                    if (wait_i + 1) % 4 == 0:
+                        logger.info(
+                            f"    ... polling {(wait_i + 1) * 250}ms: "
+                            f"value='{check.get('value', '')}' "
+                            f"pristine={check.get('ngPristine')} "
+                            f"invalid={check.get('ngInvalid')} "
+                            f"classes='{check.get('classes', '')[:60]}'"
+                        )
+                
+                # Se ng-valid confirmado, parar de tentar estrategias
+                if ng_valid:
+                    break
+                
+                # Se valor esta no campo mas ng-valid nao veio, tentar blur JS extra
+                value_check = await self.page.evaluate("""
+                    () => { 
+                        const inp = document.getElementById('bancoDestino'); 
+                        return inp ? inp.value : ''; 
+                    }
                 """)
-                if final_check and final_check.get("value") == "318":
-                    logger.info(f"    Valor 318 presente (valid={final_check.get('valid')}) — prosseguindo")
-                else:
-                    logger.warning("    Banco Destino pode nao ter sido aceito — prosseguindo mesmo assim")
+                if value_check == "318":
+                    logger.info(f"    EST.{strategy_num}: valor 318 presente mas ng-valid nao veio — tentando blur JS...")
+                    await self.page.evaluate("""
+                    () => {
+                        const inp = document.getElementById('bancoDestino');
+                        if (!inp) return;
+                        inp.blur();
+                        inp.dispatchEvent(new Event('blur', { bubbles: true }));
+                        // Forcar Angular digest
+                        try {
+                            if (window.angular) {
+                                const scope = angular.element(inp).scope();
+                                if (scope) {
+                                    scope.$apply(function() {
+                                        scope.buscarBancoCodigo && scope.buscarBancoCodigo('D', true);
+                                    });
+                                }
+                            }
+                        } catch(e) {}
+                    }
+                    """)
+                    await asyncio.sleep(2)
+                    
+                    # Re-check
+                    recheck = await self.page.evaluate("""
+                    () => {
+                        const inp = document.getElementById('bancoDestino');
+                        if (!inp) return null;
+                        return { 
+                            value: inp.value, 
+                            valid: (inp.className || '').includes('ng-valid'),
+                            invalid: (inp.className || '').includes('ng-invalid')
+                        };
+                    }
+                    """)
+                    if recheck and recheck.get("valid") and not recheck.get("invalid"):
+                        ng_valid = True
+                        logger.info(f"    EST.{strategy_num}: ng-valid CONFIRMADO apos blur JS extra!")
+                        break
+                
+                logger.warning(f"    EST.{strategy_num} NAO conseguiu ng-valid — tentando proxima...")
             
-            logger.info("    Banco Destino = 318 OK!")
-            return True
+            # ============================================================
+            # RESULTADO FINAL
+            # ============================================================
+            if ng_valid:
+                logger.info(f"    Banco Destino = 318 OK! (estrategias: {', '.join(strategies_tried)})")
+                return True
+            
+            # Mesmo sem ng-valid, verificar se valor esta la
+            final_value = await self.page.evaluate("""
+                () => { const inp = document.getElementById('bancoDestino'); return inp ? inp.value : ''; }
+            """)
+            if final_value == "318":
+                logger.warning(
+                    f"    Banco Destino = 318 NO CAMPO mas sem ng-valid. "
+                    f"Estrategias tentadas: {', '.join(strategies_tried)}. "
+                    f"Prosseguindo mesmo assim..."
+                )
+                return True
+            
+            logger.error(
+                f"    FALHA: Banco Destino NAO preenchido! "
+                f"value='{final_value}' | estrategias: {', '.join(strategies_tried)}"
+            )
+            return False
             
         except Exception as e:
             logger.error(f"    Erro ao preencher Banco Destino: {e}")
