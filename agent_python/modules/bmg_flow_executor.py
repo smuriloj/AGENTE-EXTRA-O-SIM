@@ -1261,6 +1261,233 @@ IMPORTANTE:
     # FASE 3: SELECIONAR BALDE
     # =========================================================================
 
+    async def _select_balde_dom(self, nivel_1: str, nivel_2: str) -> bool:
+        """v7.0: Selecao DOM-FIRST do balde usando IDs fixos do portal.
+        
+        Insights do Gemini (confirmados por screenshots):
+        - Menu principal 'Credito na Conta' tem id="0" (FIXO no portal)
+        - Hover (ng-mouseover) dispara expansao do submenu
+        - Sub-items sao <a class="list-group-item"> com texto direto
+        - 'CNC Novo' aparece no submenu apos hover
+        
+        Estrategia:
+        1. getElementById('0') para menu principal (ou busca por texto normalizado)
+        2. Playwright page.hover() para disparar ng-mouseover
+        3. Esperar submenu aparecer
+        4. Click JS puro no sub-item (sem mover mouse = sem hover interference)
+        
+        Returns: True se balde selecionado com sucesso
+        """
+        try:
+            logger.info(f"  [DOM-BALDE] Tentando selecao DOM-first: {nivel_1} -> {nivel_2}")
+            
+            # =============================================
+            # PASSO 1: Localizar menu principal nivel 1
+            # O portal atribui IDs numericos sequenciais:
+            # id="0" = Credito na Conta (primeiro item)
+            # id="1" = Antecipacao de Beneficio, etc.
+            # =============================================
+            menu_found = await self.page.evaluate("""
+                (targetText) => {
+                    const normalize = (s) => s.normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .toLowerCase().trim();
+                    const target = normalize(targetText);
+                    
+                    // ESTRATEGIA A: IDs conhecidos do portal BMG
+                    // Mapeamento: id="0" = Credito na Conta, etc.
+                    const knownIds = {
+                        'credito na conta': '0',
+                        'antecipacao de beneficio': '1',
+                        'campanha': '2',
+                        'fgts': '3',
+                        'bmg card': '4',
+                        'cartao beneficio': '5',
+                        'cobranca': '6',
+                        'credito consignado itau': '7',
+                    };
+                    
+                    const knownId = knownIds[target];
+                    if (knownId) {
+                        const el = document.getElementById(knownId);
+                        if (el) {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                return {
+                                    found: true,
+                                    method: 'getElementById(' + knownId + ')',
+                                    id: knownId,
+                                    text: (el.textContent || '').trim().substring(0, 60),
+                                    x: Math.round(rect.x + rect.width / 2),
+                                    y: Math.round(rect.y + rect.height / 2),
+                                    tag: el.tagName.toLowerCase(),
+                                    selector: '#' + knownId,
+                                };
+                            }
+                        }
+                    }
+                    
+                    // ESTRATEGIA B: Busca por texto normalizado (fallback)
+                    const allLinks = document.querySelectorAll(
+                        '.list-group-item, a[ng-mouseover], a[id]'
+                    );
+                    for (const a of allLinks) {
+                        const txt = normalize(a.textContent || '');
+                        if (txt.includes(target) || target.includes(txt)) {
+                            const rect = a.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                return {
+                                    found: true,
+                                    method: 'text-search',
+                                    id: a.id || '',
+                                    text: (a.textContent || '').trim().substring(0, 60),
+                                    x: Math.round(rect.x + rect.width / 2),
+                                    y: Math.round(rect.y + rect.height / 2),
+                                    tag: a.tagName.toLowerCase(),
+                                    selector: a.id ? '#' + a.id : '',
+                                };
+                            }
+                        }
+                    }
+                    
+                    return { found: false };
+                }
+            """, nivel_1)
+            
+            if not menu_found or not menu_found.get("found"):
+                logger.warning(f"  [DOM-BALDE] Menu nivel 1 '{nivel_1}' NAO encontrado via DOM")
+                return False
+            
+            logger.info(
+                f"  [DOM-BALDE] Menu encontrado: {menu_found['method']} | "
+                f"id='{menu_found.get('id','')}' | "
+                f"texto='{menu_found.get('text','')}' | "
+                f"pos=({menu_found['x']}, {menu_found['y']})"
+            )
+            
+            # =============================================
+            # PASSO 2: Hover para disparar ng-mouseover
+            # Playwright .hover() move o mouse E dispara mouseenter/mouseover
+            # que eh o trigger Angular para expandir o submenu
+            # =============================================
+            selector = menu_found.get("selector", "")
+            
+            if selector:
+                # Hover via seletor Playwright (mais preciso)
+                logger.info(f"  [DOM-BALDE] Hover via selector: {selector}")
+                try:
+                    await self.page.hover(selector, timeout=3000)
+                except Exception:
+                    # Fallback: hover por coordenadas
+                    logger.info(f"  [DOM-BALDE] Hover fallback por coordenadas ({menu_found['x']}, {menu_found['y']})")
+                    await self.page.mouse.move(menu_found['x'], menu_found['y'])
+            else:
+                # Hover por coordenadas
+                logger.info(f"  [DOM-BALDE] Hover por coordenadas ({menu_found['x']}, {menu_found['y']})")
+                await self.page.mouse.move(menu_found['x'], menu_found['y'])
+            
+            # Esperar submenu expandir (ng-mouseover -> Angular digest -> DOM update)
+            await asyncio.sleep(1.5)
+            
+            # =============================================
+            # PASSO 3: Localizar e clicar no sub-item
+            # CRITICO: Usar JS click() SEM mover mouse!
+            # Mover mouse para outro <a> faz hover -> fecha/muda submenu
+            # =============================================
+            sub_clicked = await self.page.evaluate("""
+                (targetText) => {
+                    const normalize = (s) => s.normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .toLowerCase().trim();
+                    const target = normalize(targetText);
+                    
+                    // Buscar TODOS os <a> list-group-item visiveis
+                    // Sub-items do menu expandido tem classe list-group-item
+                    const candidates = document.querySelectorAll(
+                        'a.list-group-item, .list-group a, .submenu a, .sub-menu a, ' +
+                        '[class*="sub"] a, [class*="submenu"] a'
+                    );
+                    
+                    for (const a of candidates) {
+                        const txt = normalize(a.textContent || '');
+                        if (txt === target || txt.includes(target) || target.includes(txt)) {
+                            const rect = a.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                // Click JS puro — ZERO mouse movement
+                                a.click();
+                                return {
+                                    clicked: true,
+                                    text: (a.textContent || '').trim(),
+                                    x: Math.round(rect.x + rect.width / 2),
+                                    y: Math.round(rect.y + rect.height / 2),
+                                    method: 'list-group-item-click'
+                                };
+                            }
+                        }
+                    }
+                    
+                    // FALLBACK: buscar em TODOS os <a> visiveis (nao so list-group-item)
+                    const allLinks = document.querySelectorAll('a');
+                    for (const a of allLinks) {
+                        const txt = normalize(a.textContent || '');
+                        if (txt === target || txt.includes(target)) {
+                            const rect = a.getBoundingClientRect();
+                            // Filtrar: deve estar na area do submenu (x > 200, y > 150)
+                            if (rect.width > 0 && rect.height > 0 && rect.x > 200 && rect.y > 150) {
+                                a.click();
+                                return {
+                                    clicked: true,
+                                    text: (a.textContent || '').trim(),
+                                    x: Math.round(rect.x + rect.width / 2),
+                                    y: Math.round(rect.y + rect.height / 2),
+                                    method: 'fallback-all-links'
+                                };
+                            }
+                        }
+                    }
+                    
+                    return { clicked: false };
+                }
+            """, nivel_2)
+            
+            if sub_clicked and sub_clicked.get("clicked"):
+                logger.info(
+                    f"  [DOM-BALDE] Sub-balde CLICADO: '{sub_clicked.get('text','')}' | "
+                    f"metodo={sub_clicked.get('method','')} | "
+                    f"pos=({sub_clicked.get('x',0)}, {sub_clicked.get('y',0)})"
+                )
+                return True
+            
+            # PASSO 3b: Se JS click nao achou, tentar Playwright locator
+            logger.info(f"  [DOM-BALDE] JS nao encontrou '{nivel_2}', tentando Playwright locator...")
+            try:
+                # Playwright: buscar por texto exato no link
+                locator = self.page.locator(f"a.list-group-item:has-text('{nivel_2}')")
+                if await locator.count() > 0:
+                    await locator.first.click(timeout=3000, force=True)
+                    logger.info(f"  [DOM-BALDE] Sub-balde clicado via Playwright locator!")
+                    return True
+            except Exception as e:
+                logger.debug(f"  [DOM-BALDE] Playwright locator falhou: {e}")
+            
+            # PASSO 3c: Tentar com XPath exato do Gemini
+            try:
+                xpath_sel = f"//a[contains(@class, 'list-group-item') and contains(text(), '{nivel_2}')]"
+                locator_xpath = self.page.locator(xpath_sel)
+                if await locator_xpath.count() > 0:
+                    await locator_xpath.first.click(timeout=3000, force=True)
+                    logger.info(f"  [DOM-BALDE] Sub-balde clicado via XPath Gemini!")
+                    return True
+            except Exception as e:
+                logger.debug(f"  [DOM-BALDE] XPath Gemini falhou: {e}")
+            
+            logger.warning(f"  [DOM-BALDE] Todas estrategias DOM falharam para '{nivel_2}'")
+            return False
+            
+        except Exception as e:
+            logger.warning(f"  [DOM-BALDE] Erro geral: {e}")
+            return False
+
     async def _js_click_balde_expand(self, target_text: str) -> dict:
         """(v6.3) Clica no balde nivel 1 via JS PURO para expandir sub-baldes.
         
@@ -2193,17 +2420,50 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 logger.info("  Tela de baldes ja visivel!")
 
             # 3.2 Clicar no balde nivel 1 E EXPANDIR sub-baldes
-            # v6.3 REESCRITO: Usa _js_click_balde_expand (JS puro, 6 estrategias de click)
-            # que faz inventario de links antes/depois para detectar expansao.
-            # PROBLEMA v6.2: human_click (mouse Bezier) clicava no <a> mas o Angular
-            # event handler nao era disparado corretamente → sub-baldes nao expandiam.
+            # v7.0 REESCRITO: DOM-FIRST com IDs fixos do portal (Gemini)
+            # → Se DOM funcionar, pula TUDO (expand, sub_visible, retry, etc.)
+            # → Se DOM falhar, cai no fluxo v6.3 (JS click, text_js, Vision)
             logger.info(f"Clicando no balde: '{nivel_1}'")
+            
+            # ============================================
+            # ESTRATEGIA ZERO (v7.0): DOM-FIRST
+            # Usa getElementById + hover + JS click direto
+            # Resolve nivel_1 E nivel_2 em uma unica chamada
+            # ============================================
+            dom_balde_ok = await self._select_balde_dom(nivel_1, nivel_2)
+            if dom_balde_ok:
+                logger.info(f"  >>> [DOM-BALDE] Balde selecionado via DOM-first: {nivel_1} -> {nivel_2}")
+                # Pular TUDO abaixo (expand, sub_visible checks, retries, vision)
+                # Ir direto para 3.5 (esperar cliente carregar)
+                # ---- GOTO 3.5 ----
+                logger.info(f"  >>> Sub-balde '{nivel_2}' clicado! Esperando cliente carregar...")
+                await asyncio.sleep(3)  # v6.8 TURBO
+                await self._take_screenshot("balde_selected_dom")
+                
+                # (v6.5e) POPUP BENEFICIOS pode aparecer aqui
+                benef_pre = await self._handle_beneficios_popup()
+                if benef_pre:
+                    logger.info("  [BENEFICIOS] Popup tratado na fase de carregamento do cliente!")
+                    await asyncio.sleep(3)
+                
+                # Verificar se cliente carregou
+                client_loaded = await self._verify_client_loaded()
+                if client_loaded:
+                    logger.info("  >>> Cliente carregado com sucesso apos DOM-balde!")
+                    return True
+                else:
+                    logger.warning("  Cliente nao carregou apos DOM-balde, tentando reload...")
+                    await self.page.reload()
+                    await asyncio.sleep(3)
+                    return await self._verify_client_loaded()
+            
+            logger.info(f"  [DOM-BALDE] DOM-first nao funcionou, usando fluxo classico v6.3...")
             await self._diagnose_page_elements()  # diagnostico ANTES
             
             balde_clicked = False
             sub_visible = False
             
-            # ESTRATEGIA PRINCIPAL (v6.3): JS click puro com 6 tipos de event dispatch
+            # ESTRATEGIA 1 (v6.3): JS click puro com 6 tipos de event dispatch
             expand_result = await self._js_click_balde_expand(nivel_1)
             
             if expand_result.get("clicked"):
