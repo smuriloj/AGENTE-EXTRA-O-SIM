@@ -11,20 +11,23 @@
   5. SIMULAR → 6. EXTRAIR dados → 7. Escrever EXCEL →
   8. DESISTIR → 9. PROXIMO cliente
   
-  INTELIGENCIA (v6.6):
+  INTELIGENCIA (v7.0):
   ====================
   - GPT-4o Vision para interpretar telas desconhecidas
-  - Motor de regras com 24 regras BMG-especificas
+  - Motor de regras com 25 regras BMG-especificas
   - Anti-deteccao (mouse Bezier, typing humano, fingerprint)
   - Recovery automatico (reload, re-login, session expiry)
   - Logs detalhados + screenshots em cada erro
   - LEARNING ENGINE: aprendizado persistente (popups, erros, seletores, tempos)
   - CLIENT CALLBACK: dados enviados em tempo real para GUI
+  - DOM-FIRST EXTRACTION (v7.0): Extracao de produtos via JS/DOM antes de Vision AI
+  - TURBO MODE (v6.8+): Delays reduzidos pela metade automaticamente
+  - getElementById (v6.9+): Banco Destino via ID direto + ng-valid polling
   
   INTEGRACOES:
   ============
   - VisionModule (OpenAI GPT-4o real)
-  - RuleEngine (24 regras)
+  - RuleEngine (25 regras)
   - AntiDetection (mouse, typing, fingerprint)
   - ExcelManager (BALDES.xlsx)
   - LearningEngine (aprendizado persistente em JSON)
@@ -2854,9 +2857,9 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 logger.warning("  Simulacao nao completou em 12s - tentando extrair mesmo assim")
 
             # ============================================
-            # 4.6 EXTRAIR PRODUTOS (Vision AI)
+            # 4.6 EXTRAIR PRODUTOS (v7.0: DOM-first + Vision fallback)
             # ============================================
-            logger.info("4.6 [VISION AI] Extraindo produtos da simulacao...")
+            logger.info("4.6 [DOM-FIRST] Extraindo produtos da simulacao...")
             produtos = await self._extract_products()
             result.produtos = produtos
             
@@ -5241,13 +5244,310 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
         self.vision_calls += 1
         return await self.vision.check_simular_button(screenshot)
 
+    # =========================================================================
+    # EXTRACAO DE PRODUTOS — v7.0 DOM-FIRST (Gemini XPaths)
+    # =========================================================================
+
+    async def _extract_products_dom(self) -> List[ProductInfo]:
+        """v7.0: Extrai produtos via DOM/JS — ZERO custo, ~5ms, precisao cirurgica.
+        
+        Usa seletores confirmados pelo Gemini:
+        - #simulacao-2 container principal
+        - .panel-heading-oferta para blocos de produtos
+        - col-sm-3 para colunas de valores
+        - <strong> para nomes de produtos e valores
+        
+        Retorna lista de ProductInfo ou [] se DOM falhar.
+        """
+        try:
+            logger.info("  [DOM] Extraindo produtos via JavaScript...")
+            
+            # JavaScript que varre TODA a estrutura de ofertas do portal BMG
+            # Baseado na analise do Gemini dos XPaths exatos
+            js_extract = """
+            () => {
+                const products = [];
+                
+                // ====================================================
+                // ESTRATEGIA 1: Blocos .panel-heading-oferta (principal)
+                // Cada produto tem um bloco com icone + nome + valor
+                // ====================================================
+                const panels = document.querySelectorAll('.panel-heading-oferta, [class*="panel-heading-oferta"]');
+                
+                if (panels.length > 0) {
+                    panels.forEach(panel => {
+                        try {
+                            // Subir ate o container pai do produto (row ou panel)
+                            const row = panel.closest('.row, .panel, [class*="oferta"]') || panel.parentElement;
+                            if (!row) return;
+                            
+                            // NOME: <strong> dentro do bloco de titulo
+                            // Ex: "Credito na Conta", "Antecipacao em Conta", "Cartao BMG"
+                            const strongs = row.querySelectorAll('strong');
+                            let nome = '';
+                            let valor = '';
+                            
+                            for (const s of strongs) {
+                                const txt = s.textContent.trim();
+                                // Nome do produto: texto sem numeros no inicio
+                                if (!nome && txt.length > 3 && !/^\\d/.test(txt) && !/^R\\$/.test(txt) && !/^em /.test(txt.toLowerCase())) {
+                                    nome = txt;
+                                }
+                                // Valor: padrao brasileiro "1.234,56" ou "Somente debito"
+                                if (!valor && /\\d{1,3}(?:\\.\\d{3})*,\\d{2}/.test(txt)) {
+                                    valor = txt.match(/\\d{1,3}(?:\\.\\d{3})*,\\d{2}/)[0];
+                                }
+                            }
+                            
+                            // SUB-NOME: <p> ou <small> logo apos o nome
+                            let subNome = '';
+                            const pTags = row.querySelectorAll('p, small, .text-muted, [class*="subtitle"]');
+                            for (const p of pTags) {
+                                const pText = p.textContent.trim();
+                                if (pText.length > 2 && pText.length < 80 && pText !== nome && !/\\d{1,3}\\.\\d{3},\\d{2}/.test(pText)) {
+                                    subNome = pText;
+                                    break;
+                                }
+                            }
+                            
+                            // VALOR + PARCELAS: colunas col-sm-3 ou similar
+                            let parcelas = '';
+                            const cols = row.querySelectorAll('.col-sm-3, .col-md-3, .col-sm-2, [class*="col-"]');
+                            for (const col of cols) {
+                                const colText = col.textContent.trim();
+                                // Procurar valor se ainda nao achou
+                                if (!valor) {
+                                    const valMatch = colText.match(/(\\d{1,3}(?:\\.\\d{3})*,\\d{2})/);
+                                    if (valMatch) valor = valMatch[1];
+                                }
+                                // Procurar parcelas: "em Nx de Y"
+                                const parcMatch = colText.match(/em\\s+\\d+x\\s+de\\s+\\d{1,3}(?:\\.\\d{3})*,\\d{2}/i);
+                                if (parcMatch) parcelas = parcMatch[0];
+                                // "Somente debito" para Cartao BMG
+                                if (!valor && /somente\\s+d[eé]bito/i.test(colText)) {
+                                    valor = 'Somente debito';
+                                }
+                            }
+                            
+                            // Se nao achou parcelas nas colunas, buscar no texto geral
+                            if (!parcelas) {
+                                const rowText = row.textContent;
+                                const parcFallback = rowText.match(/em\\s+\\d+x\\s+de\\s+\\d{1,3}(?:\\.\\d{3})*,\\d{2}/i);
+                                if (parcFallback) parcelas = parcFallback[0];
+                            }
+                            
+                            if (nome) {
+                                products.push({
+                                    nome: nome,
+                                    sub_nome: subNome,
+                                    valor: valor || '',
+                                    parcelas: parcelas || '',
+                                    method: 'panel-heading-oferta'
+                                });
+                            }
+                        } catch(e) { /* skip broken panel */ }
+                    });
+                }
+                
+                // ====================================================
+                // ESTRATEGIA 2: Container #simulacao-2 (fallback)
+                // Se panels nao encontrou, buscar dentro do container de simulacao
+                // ====================================================
+                if (products.length === 0) {
+                    const container = document.querySelector('#simulacao-2, #simulacao, [id*="simulacao"]');
+                    if (container) {
+                        // Buscar todos os <strong> que sao nomes de produtos conhecidos
+                        const knownProducts = [
+                            'credito na conta', 'antecipacao em conta', 'antecipação em conta',
+                            'cartao bmg', 'cartão bmg', 'cnc', 'super conta',
+                            'saque complementar', 'credito consignado', 'crédito na conta',
+                            'crédito consignado', 'empréstimo consignado', 'emprestimo consignado'
+                        ];
+                        
+                        const allStrongs = container.querySelectorAll('strong');
+                        for (const strong of allStrongs) {
+                            const txt = strong.textContent.trim();
+                            const txtLower = txt.toLowerCase();
+                            
+                            const isProduct = knownProducts.some(kp => txtLower.includes(kp));
+                            if (!isProduct) continue;
+                            
+                            // Subir 3 niveis para pegar o bloco completo
+                            let block = strong;
+                            for (let i = 0; i < 4; i++) {
+                                if (block.parentElement) block = block.parentElement;
+                            }
+                            
+                            const blockText = block.textContent;
+                            
+                            // Extrair valor
+                            let valor = '';
+                            const valMatch = blockText.match(/(\\d{1,3}(?:\\.\\d{3})*,\\d{2})/);
+                            if (valMatch) valor = valMatch[1];
+                            if (!valor && /somente\\s+d[eé]bito/i.test(blockText)) valor = 'Somente debito';
+                            
+                            // Extrair parcelas
+                            let parcelas = '';
+                            const parcMatch = blockText.match(/em\\s+\\d+x\\s+de\\s+\\d{1,3}(?:\\.\\d{3})*,\\d{2}/i);
+                            if (parcMatch) parcelas = parcMatch[0];
+                            
+                            // Sub-nome
+                            let subNome = '';
+                            const nextP = strong.parentElement ? strong.parentElement.querySelector('p, small') : null;
+                            if (nextP) subNome = nextP.textContent.trim();
+                            
+                            products.push({
+                                nome: txt,
+                                sub_nome: subNome,
+                                valor: valor,
+                                parcelas: parcelas,
+                                method: 'simulacao-container'
+                            });
+                        }
+                    }
+                }
+                
+                // ====================================================
+                // ESTRATEGIA 3: Busca global por nomes de produto (ultimo recurso DOM)
+                // ====================================================
+                if (products.length === 0) {
+                    const bodyText = document.body.innerText;
+                    const productPatterns = [
+                        { regex: /Cr[eé]dito\\s+na\\s+Conta/gi, name: 'Credito na Conta' },
+                        { regex: /Antecipa[çc][aã]o\\s+em\\s+Conta/gi, name: 'Antecipacao em Conta' },
+                        { regex: /Cart[aã]o\\s+BMG/gi, name: 'Cartao BMG' },
+                        { regex: /Saque\\s+Complementar/gi, name: 'Saque Complementar' },
+                    ];
+                    
+                    for (const pp of productPatterns) {
+                        if (pp.regex.test(bodyText)) {
+                            // Achar o elemento DOM que contem esse texto
+                            const walker = document.createTreeWalker(
+                                document.body, NodeFilter.SHOW_TEXT,
+                                { acceptNode: n => pp.regex.test(n.textContent) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT }
+                            );
+                            const textNode = walker.nextNode();
+                            if (!textNode) continue;
+                            
+                            // Reset regex lastIndex
+                            pp.regex.lastIndex = 0;
+                            
+                            let block = textNode.parentElement;
+                            for (let i = 0; i < 5; i++) {
+                                if (block && block.parentElement) block = block.parentElement;
+                            }
+                            
+                            if (!block) continue;
+                            const blockText = block.textContent;
+                            
+                            let valor = '';
+                            const vm = blockText.match(/(\\d{1,3}(?:\\.\\d{3})*,\\d{2})/);
+                            if (vm) valor = vm[1];
+                            if (!valor && /somente\\s+d[eé]bito/i.test(blockText)) valor = 'Somente debito';
+                            
+                            let parcelas = '';
+                            const pm = blockText.match(/em\\s+\\d+x\\s+de\\s+\\d{1,3}(?:\\.\\d{3})*,\\d{2}/i);
+                            if (pm) parcelas = pm[0];
+                            
+                            products.push({
+                                nome: pp.name,
+                                sub_nome: '',
+                                valor: valor,
+                                parcelas: parcelas,
+                                method: 'global-regex-dom'
+                            });
+                        }
+                    }
+                }
+                
+                // ====================================================
+                // EXTRA: Capturar dados globais (Credito Selecionado, Total)
+                // ====================================================
+                let creditoSelecionado = '';
+                let creditoTotal = '';
+                
+                const allText = document.body.innerText;
+                const selMatch = allText.match(/Cr[eé]dito\\s+Selecionado[:\\s]*(\\d{1,3}(?:\\.\\d{3})*,\\d{2})/i);
+                if (selMatch) creditoSelecionado = selMatch[1];
+                
+                const totMatch = allText.match(/Cr[eé]dito\\s+Total\\s+Dispon[ií]vel[:\\s]*(\\d{1,3}(?:\\.\\d{3})*,\\d{2})/i);
+                if (totMatch) creditoTotal = totMatch[1];
+                
+                return {
+                    products: products,
+                    credito_selecionado: creditoSelecionado,
+                    credito_total: creditoTotal,
+                    method_used: products.length > 0 ? products[0].method : 'none',
+                    total_found: products.length
+                };
+            }
+            """
+            
+            result = await self.page.evaluate(js_extract)
+            
+            if not result or not result.get("products"):
+                logger.info("  [DOM] Nenhum produto encontrado via DOM")
+                return []
+            
+            products = []
+            dom_products = result["products"]
+            credit_sel = result.get("credito_selecionado", "")
+            credit_tot = result.get("credito_total", "")
+            method = result.get("method_used", "unknown")
+            
+            logger.info(f"  [DOM] {len(dom_products)} produto(s) via {method}")
+            if credit_sel:
+                logger.info(f"  [DOM] Credito Selecionado: {credit_sel}")
+            if credit_tot:
+                logger.info(f"  [DOM] Credito Total Disponivel: {credit_tot}")
+            
+            for p in dom_products:
+                nome = p.get("nome", "").strip()
+                sub = p.get("sub_nome", "").strip()
+                full = f"{nome} - {sub}" if sub else nome
+                valor = p.get("valor", "").strip()
+                parcelas = p.get("parcelas", "").strip()
+                valor_fmt = f"{valor} {parcelas}".strip() if valor else ""
+                
+                products.append(ProductInfo(
+                    nome=nome, sub_nome=sub, full_name=full,
+                    valor=valor, parcelas=parcelas,
+                    valor_formatado=valor_fmt,
+                ))
+                logger.info(f"    [DOM] {full}: {valor_fmt or 'Sem valor'}")
+            
+            return products
+            
+        except Exception as e:
+            logger.warning(f"  [DOM] Falha na extracao DOM: {e}")
+            return []
+
     async def _extract_products(self) -> List[ProductInfo]:
-        """Extrai produtos da tela de simulacao"""
+        """v7.0: Extrai produtos — DOM PRIMEIRO (gratis/5ms), Vision AI fallback.
+        
+        Hierarquia:
+        1. DOM/JS (page.evaluate) — 0 custo, ~5ms, seletores Gemini
+        2. Vision AI (GPT-4o) — $0.01-0.03, ~3-5s, screenshot
+        3. Regex (page text) — 0 custo, ~10ms, fallback basico
+        """
         products = []
         
         try:
-            # ESTRATEGIA 1: Vision API (mais confiavel)
-            logger.info("  Usando Vision API para extrair produtos...")
+            # ==========================================
+            # ESTRATEGIA 1: DOM (v7.0 — PRINCIPAL)
+            # Zero custo, ~5ms, precisao cirurgica
+            # ==========================================
+            products = await self._extract_products_dom()
+            
+            if products:
+                logger.info(f"  [DOM] Extracao DOM sucesso: {len(products)} produto(s)")
+                return products
+            
+            # ==========================================
+            # ESTRATEGIA 2: Vision AI (fallback caro)
+            # ~$0.01-0.03/call, ~3-5s
+            # ==========================================
+            logger.info("  [VISION FALLBACK] DOM falhou, usando Vision API...")
             screenshot_bytes = await self.page.screenshot()
             self.vision_calls += 1
             
@@ -5260,7 +5560,7 @@ Para cada produto, extraia:
 1. nome: Nome do produto (ex: "Credito na Conta")
 2. sub_nome: Sub-tipo (ex: "Super Conta BMG - INSS")
 3. valor: Valor total (ex: "3.819,02")
-4. parcelas: Parcelas (ex: "em 15x de 716,67")
+4. parcelas: Parcelas (ex: "em 15x de 442,04")
 
 NAO inclua produtos da secao "Produtos Indisponiveis".
 NAO invente valores.
@@ -5290,12 +5590,18 @@ Retorne JSON:
                             valor_formatado=valor_fmt,
                         ))
                 except json.JSONDecodeError:
-                    logger.warning("  Falha ao parsear JSON da Vision API")
+                    logger.warning("  [VISION] Falha ao parsear JSON da Vision API")
             
-            # ESTRATEGIA 2: Fallback regex
-            if not products:
-                logger.info("  Fallback: extraindo por regex...")
-                products = await self._extract_products_from_text()
+            if products:
+                logger.info(f"  [VISION] Extracao Vision sucesso: {len(products)} produto(s)")
+                return products
+            
+            # ==========================================
+            # ESTRATEGIA 3: Regex (ultimo recurso)
+            # Zero custo, ~10ms, menos preciso
+            # ==========================================
+            logger.info("  [REGEX FALLBACK] Vision tambem falhou, usando regex...")
+            products = await self._extract_products_from_text()
 
         except Exception as e:
             logger.error(f"Erro ao extrair produtos: {e}")
