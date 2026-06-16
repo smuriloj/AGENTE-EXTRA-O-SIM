@@ -2904,87 +2904,173 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 await asyncio.sleep(0.5)  # v6.8 TURBO
 
             # ============================================
-            # 4.3.5 (v6.7) FECHAR POPUPS BMG AGRESSIVO — COM RETRY
+            # 4.3.5 (v7.0) FECHAR TODOS OS POPUPS BMG — MULTI-POPUP LOOP
             # ============================================
-            # Popups como "cliente vulneravel", "prova de vida", "script de atendimento"
-            # aparecem LOGO APOS o cliente carregar. Fechar com JS direto + fallback.
-            # v6.7: LOOP com 3 tentativas porque popup pode demorar a renderizar
-            logger.info("4.3.5 [v6.7] Fechamento agressivo de popups BMG (com retry)...")
-            for popup_attempt in range(3):
-                closed_count = await self._close_bmg_known_popups()
-                if closed_count > 0:
-                    logger.info(f"  Popup(s) fechado(s) na tentativa {popup_attempt + 1}")
-                    await asyncio.sleep(0.7)  # v6.8 TURBO
-                    continue
-                if popup_attempt == 0:
-                    await asyncio.sleep(0.5)  # v6.8 TURBO
-                else:
-                    break
-            
-            # v6.7: FALLBACK PLAYWRIGHT — clicar "Fechar" diretamente se JS falhou
-            # Resolve o caso onde _close_bmg_known_popups nao achou o modal
-            # mas o botao "Fechar" esta visivel na tela
-            try:
-                fechar_selectors = [
-                    "button:has-text('Fechar')",
-                    ".modal.show button:has-text('Fechar')",
-                    ".modal button:has-text('Fechar')",
-                    "[role='dialog'] button:has-text('Fechar')",
-                    "button.btn:has-text('Fechar')",
-                    "button.btn-default:has-text('Fechar')",
-                ]
-                for sel in fechar_selectors:
+            # v7.0: Sergio reportou 2+ popups SIMULTANEOS (vulneravel + script atendimento)
+            # REGRA: TODO popup que nao e da ficha do cliente → FECHAR
+            # LOOP ate nao sobrar NENHUM popup aberto (max 8 iteracoes de seguranca)
+            logger.info("4.3.5 [v7.0] Fechamento MULTI-POPUP (loop ate zerar)...")
+            total_popups_closed = 0
+            for popup_sweep in range(8):  # max 8 sweeps (seguranca anti-loop infinito)
+                sweep_closed = 0
+                
+                # --- FASE 1: JS direto para popups BMG conhecidos ---
+                js_closed = await self._close_bmg_known_popups()
+                if js_closed > 0:
+                    sweep_closed += js_closed
+                    logger.info(f"  [SWEEP {popup_sweep + 1}] {js_closed} popup(s) fechado(s) via JS")
+                    await asyncio.sleep(0.5)
+                
+                # --- FASE 2: Playwright — clicar TODOS os botoes "Fechar" visiveis ---
+                # v7.0: query_selector_all (nao query_selector!) para pegar TODOS
+                try:
+                    fechar_selectors = [
+                        "button:has-text('Fechar')",
+                        ".modal.show button:has-text('Fechar')",
+                        ".modal button:has-text('Fechar')",
+                        "[role='dialog'] button:has-text('Fechar')",
+                        "button.btn:has-text('Fechar')",
+                        "button.btn-default:has-text('Fechar')",
+                        "button:has-text('OK')",
+                        ".modal button:has-text('OK')",
+                    ]
+                    for sel in fechar_selectors:
+                        try:
+                            buttons = await self.page.query_selector_all(sel)
+                            for btn in buttons:
+                                try:
+                                    if await btn.is_visible():
+                                        await btn.click()
+                                        sweep_closed += 1
+                                        logger.info(f"  [SWEEP {popup_sweep + 1}] Botao clicado via Playwright: {sel}")
+                                        await asyncio.sleep(0.4)
+                                except Exception:
+                                    continue
+                        except Exception:
+                            continue
+                except Exception:
+                    pass
+                
+                # --- FASE 3: JS nuclear — fechar QUALQUER modal/dialog visivel ---
+                if sweep_closed == 0:
                     try:
-                        btn = await self.page.query_selector(sel)
-                        if btn and await btn.is_visible():
-                            await btn.click()
-                            logger.info(f"  [v6.7 FALLBACK] Botao 'Fechar' clicado via Playwright: {sel}")
-                            await asyncio.sleep(0.7)  # v6.8 TURBO
-                            break
+                        nuke_closed = await self.page.evaluate("""
+                            () => {
+                                let closed = 0;
+                                // Clicar TODOS os botoes visiveis com texto Fechar/OK/Confirmar
+                                const allButtons = document.querySelectorAll('button, a.btn, input[type="button"]');
+                                for (const btn of allButtons) {
+                                    const text = (btn.textContent || btn.value || '').trim().toLowerCase();
+                                    if (['fechar', 'ok', 'confirmar'].includes(text) ||
+                                        text === 'fechar' || text === '×' || text === 'x') {
+                                        const rect = btn.getBoundingClientRect();
+                                        if (rect.width > 0 && rect.height > 0 && rect.top > 0) {
+                                            // Verificar se esta dentro de modal/dialog
+                                            let inModal = false;
+                                            let parent = btn.parentElement;
+                                            for (let i = 0; i < 10 && parent; i++) {
+                                                const cls = (parent.className || '').toLowerCase();
+                                                const role = (parent.getAttribute('role') || '').toLowerCase();
+                                                if (cls.includes('modal') || role === 'dialog' ||
+                                                    cls.includes('swal') || cls.includes('bootbox')) {
+                                                    inModal = true;
+                                                    break;
+                                                }
+                                                parent = parent.parentElement;
+                                            }
+                                            if (inModal) {
+                                                btn.click();
+                                                closed++;
+                                            }
+                                        }
+                                    }
+                                }
+                                // Tambem tentar fechar via Bootstrap/Angular dismiss
+                                const dismissBtns = document.querySelectorAll(
+                                    '[data-dismiss="modal"], [data-bs-dismiss="modal"], ' +
+                                    '.modal .close, .modal button.close'
+                                );
+                                for (const btn of dismissBtns) {
+                                    const rect = btn.getBoundingClientRect();
+                                    if (rect.width > 0 && rect.height > 0) {
+                                        btn.click();
+                                        closed++;
+                                    }
+                                }
+                                return closed;
+                            }
+                        """)
+                        if nuke_closed and nuke_closed > 0:
+                            sweep_closed += nuke_closed
+                            logger.info(f"  [SWEEP {popup_sweep + 1}] {nuke_closed} popup(s) fechado(s) via JS nuclear")
+                            await asyncio.sleep(0.5)
                     except Exception:
-                        continue
-            except Exception:
-                pass
+                        pass
+                
+                total_popups_closed += sweep_closed
+                
+                # Se nenhum popup fechado neste sweep → tudo limpo, sair
+                if sweep_closed == 0:
+                    break
+                
+                # Esperar animacao de fechamento antes do proximo sweep
+                await asyncio.sleep(0.5)
+            
+            if total_popups_closed > 0:
+                logger.info(f"  TOTAL: {total_popups_closed} popup(s) fechado(s) em {popup_sweep + 1} sweep(s)")
+            else:
+                logger.info("  Nenhum popup detectado")
             
             # ============================================
-            # 4.3.8 (v6.8) VERIFICACAO PROATIVA: BANCO DESTINO = 318 SEMPRE!
-            # Roda ANTES do check de campos vermelhos!
-            # Se Banco Destino tem qualquer valor != 318, CORRIGE.
-            # v6.8: LOOP ate 3x para garantir preenchimento
+            # 4.3.8 (v7.0) VERIFICACAO PROATIVA: BANCO DESTINO
+            # REGRA DO SERGIO (v7.0):
+            #   - VAZIO → preencher com 318
+            #   - JA PREENCHIDO (qualquer codigo) → NAO MEXER, seguir
+            # v7.0: LOOP ate 3x para garantir preenchimento quando vazio
             # ============================================
-            logger.info("4.3.8 [v6.8] VERIFICACAO PROATIVA: Banco Destino DEVE ser 318...")
+            logger.info("4.3.8 [v7.0] VERIFICACAO PROATIVA: Banco Destino (Regra Sergio)...")
             banco_ok = False
             for banco_try in range(3):
                 banco_ok = await self._always_ensure_banco_destino_318()
                 if banco_ok:
-                    # Verificar se REALMENTE ficou 318
+                    # v7.0: Verificar se campo tem ALGUM valor (nao necessariamente 318)
+                    # Regra Sergio: qualquer valor preenchido = OK, so precisa de 318 se vazio
                     val_check = await self.page.evaluate("""
                     () => {
+                        // Tentar getElementById primeiro (mais confiavel)
+                        const inp = document.getElementById('bancoDestino');
+                        if (inp && inp.value && inp.value.trim()) {
+                            return inp.value.trim();
+                        }
+                        // Fallback: buscar por label
                         const inputs = document.querySelectorAll('input');
-                        for (const inp of inputs) {
-                            if (inp.value === '318') {
-                                let p = inp.parentElement;
-                                for (let i = 0; i < 5 && p; i++) {
-                                    if (/banco.?destino/i.test(p.textContent || '')) return '318';
-                                    p = p.parentElement;
+                        for (const i of inputs) {
+                            let p = i.parentElement;
+                            for (let k = 0; k < 5 && p; k++) {
+                                if (/banco.?destino/i.test(p.textContent || '')) {
+                                    return i.value ? i.value.trim() : '';
                                 }
+                                p = p.parentElement;
                             }
                         }
                         return '';
                     }
                     """)
-                    if val_check == '318':
-                        logger.info(f"  Banco Destino CONFIRMADO = 318 (tentativa {banco_try + 1})")
+                    if val_check:
+                        if val_check == '318':
+                            logger.info(f"  Banco Destino = 318 (preenchido pelo robot, tentativa {banco_try + 1})")
+                        else:
+                            logger.info(f"  Banco Destino = {val_check} (ja veio preenchido — NAO MEXER, Regra Sergio)")
                         break
                     else:
-                        logger.warning(f"  Banco Destino NAO confirmado como 318 — tentativa {banco_try + 1}/3...")
+                        logger.warning(f"  Banco Destino VAZIO apos ensure — tentativa {banco_try + 1}/3...")
                         banco_ok = False
                 else:
                     logger.warning(f"  _always_ensure falhou — tentativa {banco_try + 1}/3...")
                 await asyncio.sleep(0.5)
             
             if not banco_ok:
-                logger.warning("  FALHA ao garantir Banco Destino = 318 apos 3 tentativas — tentando continuar...")
+                logger.warning("  FALHA ao garantir Banco Destino apos 3 tentativas — tentando continuar...")
             
             # ============================================
             # 4.3.9 (v6.8) CAMPOS VERMELHOS — resolver autofix
@@ -3029,6 +3115,32 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                     if self.learning:
                         self.learning.learn_strategy("red_field_skip", True, "campo_vermelho_sem_318")
                     return result
+
+            # ============================================
+            # 4.3.99 (v7.0) VARREDURA FINAL DE POPUPS — antes de Simular
+            # ============================================
+            # v7.0: Popups podem aparecer DEPOIS do preenchimento do Banco Destino
+            # (ex: script atendimento, vulneravel, etc). Varrer uma ultima vez.
+            try:
+                final_sweep = await self._close_bmg_known_popups()
+                if final_sweep > 0:
+                    logger.info(f"  [v7.0] {final_sweep} popup(s) tardio(s) fechado(s) antes de Simular")
+                    await asyncio.sleep(0.4)
+                    # Se fechou algum, varrer Playwright tambem
+                    try:
+                        final_btns = await self.page.query_selector_all("button:has-text('Fechar')")
+                        for fb in final_btns:
+                            try:
+                                if await fb.is_visible():
+                                    await fb.click()
+                                    logger.info("  [v7.0] Botao 'Fechar' extra clicado antes de Simular")
+                                    await asyncio.sleep(0.3)
+                            except Exception:
+                                continue
+                    except Exception:
+                        pass
+            except Exception:
+                pass
 
             # ============================================
             # 4.4 CLICAR SIMULAR (scroll inteligente)
