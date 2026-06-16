@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EXTRATOR CNC v7.2 — 3 Modulos (A+C | EXT | SIM)</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0f1328;color:#e0e4f0;font-family:'Segoe UI',system-ui,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center}
+.container{max-width:720px;width:92%;padding:40px 30px;background:linear-gradient(135deg,#1a1f3a 0%,#252b4a 100%);border-radius:16px;border:1px solid #3a3f5a;box-shadow:0 20px 60px rgba(0,0,0,0.5)}
+h1{font-size:28px;text-align:center;background:linear-gradient(135deg,#00d4ff,#ab47bc,#00c853);-webkit-background-clip:text;-webkit-text-fill-color:transparent;margin-bottom:8px}
+.version{text-align:center;color:#8088a8;font-size:13px;margin-bottom:24px}
+.badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:10px;margin-left:4px;color:#fff}
+.badge-ac{background:#00d4ff;color:#000}
+.badge-ext{background:#ab47bc}
+.badge-sim{background:#00c853;color:#000}
+.section{background:#0a0d1a;border-radius:10px;padding:18px;margin-bottom:16px;border:1px solid #2a2f4a}
+.section h3{font-size:15px;margin-bottom:10px}
+.h-ac{color:#00d4ff}
+.h-ext{color:#ab47bc}
+.h-sim{color:#00c853}
+.section ul{list-style:none;padding-left:0}
+.section li{padding:4px 0;font-size:13px;color:#b0b8d0}
+.section li::before{content:">";color:#00c853;margin-right:8px;font-weight:bold}
+.new::before{content:"*";color:#ab47bc !important}
+.sim::before{content:"+";color:#00c853 !important}
+.highlight{background:#00c85320;border:1px solid #00c853;border-radius:8px;padding:14px;margin-bottom:16px;text-align:center}
+.highlight p{color:#00c853;font-size:14px;font-weight:600}
+.modules{display:flex;gap:8px;margin-bottom:16px}
+.module{flex:1;background:#0a0d1a;border-radius:8px;padding:12px;border:1px solid #2a2f4a;text-align:center}
+.module h4{font-size:13px;margin-bottom:6px}
+.module p{font-size:11px;color:#8088a8}
+.download-btn{display:block;width:100%;padding:16px;background:linear-gradient(135deg,#00c853,#00d4ff);color:#000;text-align:center;text-decoration:none;font-size:17px;font-weight:bold;border-radius:10px;margin-top:20px;transition:all .2s}
+.download-btn:hover{transform:translateY(-2px);box-shadow:0 8px 25px rgba(0,212,255,0.3)}
+.stats{display:flex;justify-content:space-around;margin-top:16px;padding-top:16px;border-top:1px solid #3a3f5a}
+.stat{text-align:center}
+.stat .num{font-size:22px;font-weight:bold;color:#00d4ff}
+.stat .label{font-size:11px;color:#8088a8;margin-top:2px}
+.commit{text-align:center;color:#555;font-size:11px;margin-top:12px}
+</style>
+</head>
+<body>
+<div class="container">
+<h1>EXTRATOR CNC v7.2</h1>
+<div class="version">Plataforma Completa BMG — 3 Modulos Independentes
+<span class="badge badge-ac">A+C</span>
+<span class="badge badge-ext">EXT</span>
+<span class="badge badge-sim">SIM</span>
+</div>
+
+<div class="highlight">
+<p>v7.2 — 3 Modulos: Acionamento + Extracao + Simulacao por CPF</p>
+</div>
+
+<div class="modules">
+<div class="module">
+<h4 style="color:#00d4ff">A+C</h4>
+<p>Acionamento de Base + Simulacao</p>
+<p style="color:#00d4ff;font-weight:bold;margin-top:4px">LOGS | CLIENTES</p>
+</div>
+<div class="module">
+<h4 style="color:#ab47bc">EXT</h4>
+<p>Extracao / Drainer HTTP</p>
+<p style="color:#ab47bc;font-weight:bold;margin-top:4px">LOGS | CLIENTES</p>
+</div>
+<div class="module">
+<h4 style="color:#00c853">SIM</h4>
+<p>Simulacao Pura por CPF</p>
+<p style="color:#00c853;font-weight:bold;margin-top:4px">LOGS | CLIENTES</p>
+</div>
+</div>
+
+<div class="section">
+<h3 class="h-sim">Novo: Modulo SIM (Simulacao por CPF)</h3>
+<ul>
+<li class="sim">Input manual (digitar/colar CPFs) ou upload Excel/CSV (coluna A)</li>
+<li class="sim">CPFParser: parse automatico de CPFs (virgula, linha, ponto-virgula)</li>
+<li class="sim">Fluxo: prospeccao -> #id-txt-cpf -> ficha cliente -> Banco 318 -> Simular</li>
+<li class="sim">Banco Destino: VAZIO = 318; PREENCHIDO = manter (regra Sergio)</li>
+<li class="sim">Controles: Start / Pause / Stop + Export XLSX/CSV</li>
+<li class="sim">Treeview 12 colunas com resultados em tempo real</li>
+</ul>
+</div>
+
+<div class="section">
+<h3 class="h-ext">Modulo EXT (Drainer v2.0)</h3>
+<ul>
+<li class="new">IMPORTAR SESSAO do Navegador (reutiliza login Playwright)</li>
+<li class="new">Multi-login com persistencia + nome dono</li>
+<li class="new">Campanhas: listar, selecionar, drenar filas</li>
+<li class="new">Async cookie bridge + auto-renovacao</li>
+<li class="new">Treeview 12 colunas (leads extraidos)</li>
+</ul>
+</div>
+
+<div class="section">
+<h3 class="h-ac">Modulo A+C + Core</h3>
+<ul>
+<li>AgentBrain v7.0 — Cerebro autonomo (DOM -> Memoria -> GPT)</li>
+<li>6 abas com cores por modulo (ACCENT / PURPLE / GREEN)</li>
+<li>Motor de Regras (37 regras) + Learning Engine</li>
+<li>Anti-deteccao (Bezier, fingerprint, Gaussian typing)</li>
+<li>Balde vazio fallback (fecha popup + re-seleciona balde)</li>
+<li>Export Excel para clientes do extrator</li>
+<li>Zero janela CMD (console=False)</li>
+</ul>
+</div>
+
+<a href="extrator_cnc_v7.2.zip" class="download-btn" download>BAIXAR EXTRATOR CNC v7.2 (161 KB)</a>
+
+<div class="stats">
+<div class="stat"><div class="num">15,685</div><div class="label">linhas de codigo</div></div>
+<div class="stat"><div class="num">9</div><div class="label">modulos</div></div>
+<div class="stat"><div class="num">131/131</div><div class="label">testes OK</div></div>
+<div class="stat"><div class="num">3</div><div class="label">modulos BMG</div></div>
+</div>
+
+<div class="commit">commit 5072235 | build 16/06/2025</div>
+</div>
+</body>
+</html>
