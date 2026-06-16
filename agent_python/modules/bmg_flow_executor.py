@@ -4694,42 +4694,44 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             return False
 
     async def _always_ensure_banco_destino_318(self) -> bool:
-        """REGRA ABSOLUTA: Banco Destino EH SEMPRE 318, SEMPRE!
+        """v7.0: Verifica Banco Destino e age conforme REGRA DO SERGIO:
         
-        v6.9 REESCRITO: Usa id='bancoDestino' DIRETO (confirmado por Gemini).
-        O campo tem ID fixo no portal BMG — nao precisa mais buscar por label.
+        REGRA (confirmada por Sergio, 3 pontos):
+        1. Banco Destino VAZIO → preencher com 318
+        2. Banco Destino JA PREENCHIDO (qualquer codigo) → SIMULAR direto, NAO mexer!
+        3. Se travar no campo vazio → 4 estrategias escalonadas para preencher 318
         
-        ESTRATEGIA:
-        1. document.getElementById('bancoDestino') — DIRETO, 100% confiavel
-        2. Se id nao existir, fallback por XPath //input[@id='bancoDestino']
-        3. Se nada, fallback por label (legado)
+        ANTES (v6.9): Sobrescrevia QUALQUER valor com 318 — ERRADO!
+        AGORA (v7.0): So preenche 318 se VAZIO. Se ja tem valor → segue em frente.
+        
+        Usa id='bancoDestino' DIRETO (confirmado por Gemini + screenshot Sergio).
         """
         try:
-            logger.info("    [v6.9] VERIFICACAO PROATIVA: Banco Destino SEMPRE = 318...")
+            logger.info("    [v7.0] Verificando Banco Destino...")
             
             # LEITURA DIRETA pelo ID fixo — ultra rapido
             banco_check = await self.page.evaluate("""
             () => {
-                // ESTRATEGIA 1: ID DIRETO (confirmado pelo Gemini/analise da pagina)
+                // ID DIRETO (confirmado pelo Gemini/analise da pagina)
                 const inp = document.getElementById('bancoDestino');
                 if (inp) {
                     const rect = inp.getBoundingClientRect();
                     const classes = inp.className || '';
-                    const isValid = classes.includes('ng-valid');
-                    const isInvalid = classes.includes('ng-invalid');
                     return { 
                         found: true, value: (inp.value || '').trim(), 
                         id: 'bancoDestino', method: 'getElementById',
-                        ngValid: isValid, ngInvalid: isInvalid,
-                        visible: rect.width > 0 && rect.height > 0
+                        ngValid: classes.includes('ng-valid'),
+                        ngInvalid: classes.includes('ng-invalid'),
+                        ngPristine: classes.includes('ng-pristine'),
+                        visible: rect.width > 0 && rect.height > 0,
+                        classes: classes.substring(0, 100)
                     };
                 }
                 
-                // ESTRATEGIA 2: querySelector com variantes do ID
+                // Fallback: querySelector
                 const sels = [
                     '#bancoDestino', 'input[id="bancoDestino"]',
-                    'input[id*="bancoDestino"]', 'input[id*="bancoDest"]',
-                    'input[name*="bancoDestino"]', 'input[name*="bancoDest"]'
+                    'input[id*="bancoDestino"]', 'input[name*="bancoDestino"]'
                 ];
                 for (const sel of sels) {
                     const el = document.querySelector(sel);
@@ -4740,7 +4742,9 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                             id: el.id || '', method: 'querySelector:' + sel,
                             ngValid: classes.includes('ng-valid'),
                             ngInvalid: classes.includes('ng-invalid'),
-                            visible: true
+                            ngPristine: classes.includes('ng-pristine'),
+                            visible: true,
+                            classes: classes.substring(0, 100)
                         };
                     }
                 }
@@ -4750,41 +4754,128 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             """)
             
             if not banco_check or not banco_check.get("found"):
-                logger.info(f"    Campo #bancoDestino nao encontrado ({banco_check.get('method') if banco_check else 'null'}) — pode estar em outra tela")
-                return True  # Nao eh erro
+                logger.info(f"    Campo #bancoDestino nao encontrado — pode estar em outra tela")
+                return True  # Nao eh erro — campo pode nao existir nesta tela
             
             current_value = (banco_check.get("value") or "").strip()
-            logger.info(f"    Banco Destino = '{current_value}' (via {banco_check.get('method')}, ng-valid={banco_check.get('ngValid')}, ng-invalid={banco_check.get('ngInvalid')})")
+            is_valid = banco_check.get("ngValid", False)
+            is_invalid = banco_check.get("ngInvalid", False)
+            is_pristine = banco_check.get("ngPristine", False)
             
-            # JA EH 318 E VALIDO? Perfeito!
-            if current_value == "318":
-                if banco_check.get("ngValid"):
+            logger.info(
+                f"    Banco Destino = '{current_value}' | "
+                f"valid={is_valid} invalid={is_invalid} pristine={is_pristine} | "
+                f"via {banco_check.get('method')}"
+            )
+            
+            # =====================================================
+            # CASO 1: JA PREENCHIDO COM QUALQUER VALOR + NG-VALID
+            # REGRA SERGIO: "quando vem preenchido com qualquer codigo,
+            #                ja deve clicar em simular"
+            # → NAO MEXER! Seguir direto para Simular.
+            # =====================================================
+            if current_value and is_valid and not is_invalid:
+                if current_value == "318":
                     logger.info("    Banco Destino = 318 + ng-valid — PERFEITO!")
                 else:
-                    logger.info("    Banco Destino = 318 (aguardando ng-valid)...")
+                    logger.info(f"    Banco Destino = '{current_value}' (nao eh 318 mas JA PREENCHIDO + ng-valid) — SEGUIR para Simular!")
                 return True
             
-            # NAO EH 318 → CORRIGIR!
-            if current_value:
-                logger.warning(f"    !!! BANCO DESTINO = '{current_value}' — ERRADO! Corrigindo para 318...")
-            else:
+            # =====================================================
+            # CASO 2: PREENCHIDO MAS SEM NG-VALID
+            # Valor existe mas Angular ainda nao validou
+            # → Tentar Tab/blur para forcar validacao, mas NAO sobrescrever
+            # =====================================================
+            if current_value and (not is_valid or is_invalid):
+                logger.info(f"    Banco Destino = '{current_value}' (preenchido mas ng-invalid) — forcar blur/validacao...")
+                
+                # Tab para disparar blur → Angular le value → buscarBancoCodigo
+                try:
+                    # Focar no campo e dar Tab
+                    await self.page.evaluate("""
+                    () => {
+                        const inp = document.getElementById('bancoDestino');
+                        if (!inp) return;
+                        inp.focus();
+                        inp.dispatchEvent(new Event('focus', { bubbles: true }));
+                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                        inp.dispatchEvent(new Event('change', { bubbles: true }));
+                        inp.dispatchEvent(new Event('blur', { bubbles: true }));
+                        // Angular triggerHandler
+                        try {
+                            if (window.angular) {
+                                const ngEl = angular.element(inp);
+                                const ngModel = ngEl.controller('ngModel');
+                                if (ngModel) {
+                                    ngModel.$setViewValue(inp.value);
+                                    ngModel.$commitViewValue();
+                                    ngModel.$setDirty();
+                                    ngModel.$validate();
+                                }
+                                const scope = ngEl.scope();
+                                if (scope && typeof scope.buscarBancoCodigo === 'function') {
+                                    scope.$apply(function() {
+                                        scope.buscarBancoCodigo('D', true);
+                                    });
+                                }
+                            }
+                        } catch(e) {}
+                    }
+                    """)
+                    await self.page.keyboard.press("Tab")
+                    await asyncio.sleep(2)
+                except Exception:
+                    pass
+                
+                # Re-check
+                recheck = await self.page.evaluate("""
+                () => {
+                    const inp = document.getElementById('bancoDestino');
+                    if (!inp) return null;
+                    return { 
+                        value: inp.value, 
+                        valid: (inp.className || '').includes('ng-valid'),
+                        invalid: (inp.className || '').includes('ng-invalid')
+                    };
+                }
+                """)
+                if recheck and recheck.get("value"):
+                    if recheck.get("valid"):
+                        logger.info(f"    Banco Destino = '{recheck['value']}' agora ng-valid — SEGUIR!")
+                    else:
+                        logger.info(f"    Banco Destino = '{recheck['value']}' (valor presente) — SEGUIR mesmo sem ng-valid!")
+                    return True
+            
+            # =====================================================
+            # CASO 3: VAZIO (ng-pristine ng-invalid ng-invalid-required)
+            # REGRA SERGIO: "Banco destino nao preenchido → preencher com 318"
+            # → PREENCHER COM 318!
+            # =====================================================
+            if not current_value:
                 logger.info("    Banco Destino VAZIO — preenchendo com 318...")
+                
+                filled = await self._fill_banco_destino_318()
+                
+                if filled:
+                    logger.info("    BANCO DESTINO = 318 PREENCHIDO!")
+                    if self.learning:
+                        self.learning.learn_strategy("banco_destino_fill_318", True, "campo_vazio_preenchido")
+                    return True
+                else:
+                    logger.error("    FALHA ao preencher Banco Destino com 318!")
+                    if self.learning:
+                        self.learning.learn_error("banco_destino_fill_318_falha", "campo_vazio", "4_estrategias_falharam", False)
+                    return False
             
-            filled = await self._fill_banco_destino_318()
-            
-            if filled:
-                logger.info("    BANCO DESTINO CORRIGIDO para 318!")
-                if self.learning:
-                    self.learning.learn_strategy("banco_destino_proativo", True, f"corrigido_de_{current_value}_para_318")
-                return True
-            else:
-                logger.error("    FALHA ao corrigir Banco Destino para 318!")
-                if self.learning:
-                    self.learning.learn_error("banco_destino_proativo_falha", f"valor_atual={current_value}", "tentou_fill_318", False)
-                return False
+            # =====================================================
+            # CASO 4: Situacao inesperada — logar e seguir
+            # =====================================================
+            logger.warning(f"    Banco Destino situacao inesperada: value='{current_value}' valid={is_valid} — seguindo...")
+            return True
                 
         except Exception as e:
-            logger.warning(f"    Erro na verificacao proativa Banco Destino: {e}")
+            logger.warning(f"    Erro na verificacao Banco Destino: {e}")
+            # Em caso de erro, tentar preencher 318 como safety net
             try:
                 return await self._fill_banco_destino_318()
             except Exception:
