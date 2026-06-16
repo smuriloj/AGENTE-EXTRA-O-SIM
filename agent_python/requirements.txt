@@ -1,5 +1,5 @@
 # =============================================================================
-# EXTRATOR CNC - Dependencias Python
+# EXTRATOR CNC v7.1 - Dependencias Python
 # =============================================================================
 # Instalar: pip install -r requirements.txt
 # Depois:   playwright install chromium
@@ -16,3 +16,6 @@ openai>=1.12.0
 
 # Variaveis de ambiente (.env)
 python-dotenv>=1.0.0
+
+# HTTP requests (BMG Drainer)
+requests>=2.31.0
