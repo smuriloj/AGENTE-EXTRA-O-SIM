@@ -1,6 +1,6 @@
 """
 =============================================================================
-  EXTRATOR CNC v7.2 - Plataforma Completa BMG (3 Modulos)
+  EXTRATOR CNC v7.3 - Plataforma Completa BMG (3 Modulos)
 =============================================================================
   - Tela 1: Login/credenciais
   - Tela 2: Dashboard com 3 MODULOS (abas por operacao):
@@ -218,7 +218,7 @@ class ConfigWindow:
         self.values = load_env_values()
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v7.2")
+        self.root.title("Extrator CNC v7.3")
         self.root.resizable(False, False)
         
         w, h = 560, 680
@@ -404,7 +404,7 @@ class QueueLogHandler(logging.Handler):
 # =============================================================================
 class MainWindow:
     """
-    Dashboard v7.2 com 3 MODULOS:
+    Dashboard v7.3 com 3 MODULOS:
     - Top bar: titulo + status
     - Cards de metricas
     - PAINEL DE CONTROLE com botoes de acao
@@ -444,7 +444,7 @@ class MainWindow:
         self._sim_running = False
         
         self.root = tk.Tk()
-        self.root.title("Extrator CNC v7.2")
+        self.root.title("Extrator CNC v7.3")
         
         w, h = 1100, 750
         sx = (self.root.winfo_screenwidth() - w) // 2
@@ -468,7 +468,7 @@ class MainWindow:
         
         tl = tk.Frame(top, bg=BG2)
         tl.pack(side="left", padx=16, pady=8)
-        tk.Label(tl, text="EXTRATOR CNC v7.2", font=("Segoe UI", 16, "bold"),
+        tk.Label(tl, text="EXTRATOR CNC v7.3", font=("Segoe UI", 16, "bold"),
                  fg=ACCENT, bg=BG2).pack(anchor="w")
         tk.Label(tl, text=f"A+C | EXT | SIM — {config['balde_nivel_1']} > {config['balde_nivel_2']}",
                  font=("Segoe UI", 9), fg=FG2, bg=BG2).pack(anchor="w")
@@ -532,6 +532,17 @@ class MainWindow:
             self.action_buttons[cmd_name] = btn
         
         tk.Frame(ctrl_frame, bg="#3a3f5a", height=1).pack(fill="x", padx=12, pady=6)
+        
+        # v7.3: Botao PAUSAR/CONTINUAR — pausa sessao A+C para colher evidencias
+        self.btn_ac_pause = tk.Button(
+            ctrl_frame, text="  PAUSAR SESSAO  ",
+            font=("Segoe UI", 9, "bold"), bg="#ffc107", fg="#000",
+            relief="flat", cursor="hand2", anchor="w",
+            activebackground="#ffc107",
+            command=self._ac_toggle_pause
+        )
+        self.btn_ac_pause.pack(fill="x", padx=12, pady=2, ipady=3)
+        self._ac_paused = False
         
         # Botao Exportar Excel
         self.btn_export = tk.Button(
@@ -2192,6 +2203,33 @@ class MainWindow:
             self._append_log(f">>> Erro ao exportar Excel: {e}", "ERROR")
             messagebox.showerror("Erro", f"Erro ao exportar:\n{e}")
     
+    def _ac_toggle_pause(self):
+        """v7.3: Alterna PAUSE/CONTINUE da sessao A+C.
+        
+        Envia comando para a thread do agente pausar/retomar o flow executor.
+        Permite ao Sergio parar para colher evidencias (screenshots manuais).
+        """
+        if not self._ac_paused:
+            # PAUSAR
+            self._ac_paused = True
+            self.btn_ac_pause.configure(
+                text="  CONTINUAR  ", bg="#00c853", fg="#fff",
+                activebackground="#00c853"
+            )
+            self.lbl_cmd_status.configure(text="SESSAO PAUSADA (colhendo evidencias)")
+            self._append_log(">>> SESSAO A+C PAUSADA — Colha suas evidencias!", "WARNING")
+            self.cmd_queue.put("__ac_pause__")
+        else:
+            # CONTINUAR
+            self._ac_paused = False
+            self.btn_ac_pause.configure(
+                text="  PAUSAR SESSAO  ", bg="#ffc107", fg="#000",
+                activebackground="#ffc107"
+            )
+            self.lbl_cmd_status.configure(text="Sessao retomada")
+            self._append_log(">>> SESSAO A+C RETOMADA — Processamento continuando!", "SUCCESS")
+            self.cmd_queue.put("__ac_resume__")
+    
     def _send_command(self, cmd_name):
         """Envia comando para a thread do agente."""
         if self._busy:
@@ -2209,6 +2247,12 @@ class MainWindow:
     def _set_buttons_state(self, state):
         for btn in self.action_buttons.values():
             btn.configure(state=state)
+        # v7.3: PAUSAR SESSAO nunca eh desabilitado — sempre acessivel
+        # para o Sergio poder pausar/continuar a qualquer momento
+        try:
+            self.btn_ac_pause.configure(state="normal")
+        except Exception:
+            pass
     
     def _on_command_done(self, result_text):
         """Chamado quando um comando termina."""
@@ -2217,6 +2261,15 @@ class MainWindow:
         self.lbl_cmd_status.configure(text="Pronto para comandos")
         if result_text:
             self._append_log(f">>> Resultado: {result_text}", "SUCCESS")
+        # v7.3: Resetar botao PAUSAR quando sessao termina
+        self._ac_paused = False
+        try:
+            self.btn_ac_pause.configure(
+                text="  PAUSAR SESSAO  ", bg="#ffc107", fg="#000",
+                activebackground="#ffc107"
+            )
+        except Exception:
+            pass
     
     def _on_command_error(self, error_text):
         """Chamado quando um comando falha."""
@@ -3010,7 +3063,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
             logger.info("[v7.2] Playwright context compartilhado com GUI (Drainer)")
             
             logger.info("=" * 55)
-            logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica (v7.2)...")
+            logger.info("  NAVEGADOR PRONTO — Iniciando sessao automatica (v7.3)...")
             logger.info("=" * 55)
             log_queue.put(("cmd_done", 0, "Navegador pronto. Iniciando modo automatico..."))
             
@@ -3072,6 +3125,19 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                         logger.error(f"[SIM] Erro fatal na simulacao: {e}")
                         if main_window._sim_engine:
                             main_window._sim_engine._update_status("ERRO", str(e))
+                    continue
+                
+                # v7.3: A+C PAUSE/RESUME — controla pause no FlowExecutor
+                if cmd_name == "__ac_pause__":
+                    if flow is not None:
+                        flow.pause()
+                        logger.info("[v7.3] Sessao A+C PAUSADA via GUI")
+                    continue
+                
+                if cmd_name == "__ac_resume__":
+                    if flow is not None:
+                        flow.resume()
+                        logger.info("[v7.3] Sessao A+C RETOMADA via GUI")
                     continue
                 
                 # Verificar se browser ainda esta vivo
@@ -3166,7 +3232,7 @@ def run_agent_thread(config: dict, log_queue: queue.Queue,
                 elif cmd == "sessao":
                     try:
                         logger.info("=" * 55)
-                        logger.info("  SESSAO COMPLETA — Modo automatico (v7.2)")
+                        logger.info("  SESSAO COMPLETA — Modo automatico (v7.3)")
                         logger.info("=" * 55)
                         log_queue.put(("status", 1, "EXECUTANDO"))
                         

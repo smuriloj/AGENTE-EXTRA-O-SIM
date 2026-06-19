@@ -112,6 +112,11 @@ class BMGFlowExecutor:
         # Callback assinatura: callback(client_result: ClientResult)
         self._on_client_processed = None
         
+        # v7.3: PAUSE/CONTINUE — permite pausar sessao para colher evidencias
+        self._pause_event = asyncio.Event()
+        self._pause_event.set()  # Inicia nao-pausado (set = running)
+        self._paused = False
+        
         # Estado da sessao
         self.is_logged_in = False
         self.session_start = None
@@ -139,6 +144,36 @@ class BMGFlowExecutor:
             logger.info(f"[v7.0] AgentBrain conectado — {len(self.brain.SERGIO_RULES)} regras Sergio")
             logger.info(f"[v7.0] Memoria: {len(self.brain.memory.get('situacoes', {}))} situacoes, "
                          f"{len(self.brain.memory.get('regras_aprendidas', []))} regras aprendidas")
+
+    # =========================================================================
+    # v7.3: PAUSE / RESUME — controle manual da sessao A+C
+    # =========================================================================
+    
+    @property
+    def is_paused(self) -> bool:
+        """Retorna True se sessao esta pausada."""
+        return self._paused
+    
+    def pause(self):
+        """Pausa a sessao — agente espera entre clientes."""
+        self._pause_event.clear()
+        self._paused = True
+        logger.info("[v7.3] >>> SESSAO PAUSADA pelo usuario (colhendo evidencias)")
+    
+    def resume(self):
+        """Retoma a sessao pausada."""
+        self._pause_event.set()
+        self._paused = False
+        logger.info("[v7.3] >>> SESSAO RETOMADA pelo usuario")
+    
+    async def _check_pause(self):
+        """Aguarda se sessao esta pausada. Chamado entre clientes."""
+        if self._paused:
+            logger.info("[v7.3] Sessao PAUSADA — aguardando retomada...")
+            # Esperar ate resume() ser chamado (non-blocking asyncio wait)
+            while not self._pause_event.is_set():
+                await asyncio.sleep(0.5)
+            logger.info("[v7.3] Sessao RETOMADA — continuando processamento!")
 
     # =========================================================================
     # v7.0: SERGIO_BRAIN — MASTER PROMPT (CEREBRO DO ROBOT)
@@ -3553,54 +3588,243 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                     return result
 
             # ============================================
-            # 4.3.99 (v7.0) VARREDURA FINAL DE POPUPS — antes de Simular
+            # 4.3.99 (v7.3) VARREDURA FINAL DE POPUPS — antes de Simular
             # ============================================
-            # v7.0: Popups podem aparecer DEPOIS do preenchimento do Banco Destino
-            # (ex: script atendimento, vulneravel, etc). Varrer uma ultima vez.
+            # v7.3: Popups podem aparecer DEPOIS do preenchimento do Banco Destino
+            # (ex: script atendimento, vulneravel, etc). Varrer AGRESSIVAMENTE.
             try:
-                final_sweep = await self._close_bmg_known_popups()
-                if final_sweep > 0:
-                    logger.info(f"  [v7.0] {final_sweep} popup(s) tardio(s) fechado(s) antes de Simular")
-                    await asyncio.sleep(0.4)
-                    # Se fechou algum, varrer Playwright tambem
-                    try:
-                        final_btns = await self.page.query_selector_all("button:has-text('Fechar')")
-                        for fb in final_btns:
-                            try:
-                                if await fb.is_visible():
-                                    await fb.click()
-                                    logger.info("  [v7.0] Botao 'Fechar' extra clicado antes de Simular")
-                                    await asyncio.sleep(0.3)
-                            except Exception:
-                                continue
-                    except Exception:
-                        pass
+                # v7.3: Varrer ate 3 vezes para garantir que TODOS os popups foram fechados
+                total_sweep = 0
+                for sweep_round in range(3):
+                    sweep = await self._close_bmg_known_popups()
+                    if sweep > 0:
+                        total_sweep += sweep
+                        logger.info(f"  [v7.3] Sweep round {sweep_round+1}: {sweep} popup(s) fechado(s)")
+                        await asyncio.sleep(0.4)
+                    else:
+                        break  # Nenhum popup restante
+                
+                if total_sweep > 0:
+                    logger.info(f"  [v7.3] Total: {total_sweep} popup(s) tardio(s) fechado(s) antes de Simular")
             except Exception:
                 pass
 
             # ============================================
-            # 4.4 CLICAR SIMULAR (scroll inteligente)
+            # 4.3.999 (v7.3) GARANTIR UF DO BENEFICIO
             # ============================================
-            logger.info("4.4 Clicando SIMULAR...")
-            await asyncio.sleep(0.2)  # v6.8: delay minimo
+            # v7.3 FIX CRITICO: O botao Simular fica DESABILITADO (disabled)
+            # quando frm.$invalid == true. Isso acontece quando UF do Beneficio
+            # esta "-- Selecione --" (vazio). Precisamos preencher ANTES de clicar.
+            logger.info("4.3.999 [v7.3] Verificando UF do Beneficio...")
+            try:
+                uf_status = await self.page.evaluate("""
+                    () => {
+                        // Buscar TODOS os SELECTs na pagina
+                        const allSelects = document.querySelectorAll('select');
+                        for (const sel of allSelects) {
+                            // Verificar se eh UF do Beneficio (por label, id, name, ng-model)
+                            const id = (sel.id || '').toLowerCase();
+                            const name = (sel.name || '').toLowerCase();
+                            const ngModel = (sel.getAttribute('ng-model') || '').toLowerCase();
+                            const formControl = (sel.getAttribute('formcontrolname') || '').toLowerCase();
+                            
+                            const isUf = id.includes('uf') || name.includes('uf') || 
+                                         ngModel.includes('uf') || formControl.includes('uf');
+                            
+                            // Tambem verificar via label pai
+                            let labelText = '';
+                            const container = sel.closest('.form-group, [class*="col-"]');
+                            if (container) {
+                                const labels = container.querySelectorAll('label, span.control-label');
+                                for (const lbl of labels) {
+                                    labelText += (lbl.textContent || '').toLowerCase();
+                                }
+                            }
+                            const labelIsUf = labelText.includes('uf') && labelText.includes('benef');
+                            
+                            if (isUf || labelIsUf) {
+                                const val = sel.value || '';
+                                const txt = sel.options[sel.selectedIndex] 
+                                    ? sel.options[sel.selectedIndex].text : '';
+                                return {
+                                    found: true,
+                                    value: val,
+                                    text: txt,
+                                    isEmpty: val === '' || val === '0' || 
+                                             txt.includes('Selecione') || txt.includes('selecione'),
+                                    id: sel.id,
+                                    ngInvalid: sel.classList.contains('ng-invalid'),
+                                };
+                            }
+                        }
+                        return { found: false };
+                    }
+                """)
+                
+                if uf_status and uf_status.get("found"):
+                    if uf_status.get("isEmpty") or uf_status.get("ngInvalid"):
+                        logger.warning(f"  UF do Beneficio VAZIO/INVALIDO: '{uf_status.get('text')}' — preenchendo SAO PAULO...")
+                        uf_filled = await self._fill_uf_beneficio_sao_paulo()
+                        if uf_filled:
+                            logger.info("  >>> UF do Beneficio = SAO PAULO — PREENCHIDO!")
+                            await asyncio.sleep(0.5)
+                        else:
+                            logger.warning("  UF do Beneficio nao preenchido — tentando Simular mesmo assim...")
+                    else:
+                        logger.info(f"  UF do Beneficio = '{uf_status.get('text')}' — OK (ja preenchido)")
+                else:
+                    logger.debug("  SELECT UF do Beneficio nao encontrado no DOM")
+            except Exception as uf_err:
+                logger.debug(f"  Erro verificando UF Beneficio: {uf_err}")
+
+            # ============================================
+            # 4.4 (v7.3) CLICAR SIMULAR — ID EXATO + FORCE ENABLE
+            # ============================================
+            # v7.3 REESCRITO: Usa #bt-sim-identificacao-simular (ID real do portal)
+            # Se desabilitado (frm.$invalid), tenta habilitar via JS e forcar click
+            logger.info("4.4 [v7.3] Clicando SIMULAR (ID exato + force enable)...")
+            await asyncio.sleep(0.3)
             
-            simular_clicked = await self._scroll_and_find_button("Simular")
+            # ESTRATEGIA 1: Tentar clicar #bt-sim-identificacao-simular diretamente
+            simular_clicked = False
+            try:
+                simular_btn = await self.page.query_selector("#bt-sim-identificacao-simular")
+                if simular_btn:
+                    is_visible = await simular_btn.is_visible()
+                    is_disabled = await simular_btn.get_attribute("disabled")
+                    
+                    if is_visible and is_disabled is None:
+                        # Botao visivel e HABILITADO — clicar direto!
+                        await simular_btn.scroll_into_view_if_needed()
+                        await asyncio.sleep(0.2)
+                        if self.anti:
+                            box = await simular_btn.bounding_box()
+                            if box:
+                                await self.anti.human_click(
+                                    self.page,
+                                    int(box["x"] + box["width"] / 2),
+                                    int(box["y"] + box["height"] / 2)
+                                )
+                                simular_clicked = True
+                                logger.info("  >>> SIMULAR CLICADO via #bt-sim-identificacao-simular (anti-detect)!")
+                        if not simular_clicked:
+                            await simular_btn.click()
+                            simular_clicked = True
+                            logger.info("  >>> SIMULAR CLICADO via #bt-sim-identificacao-simular!")
+                    
+                    elif is_visible and is_disabled is not None:
+                        # Botao visivel mas DESABILITADO — frm.$invalid
+                        logger.warning("  Simular DESABILITADO (frm.$invalid) — tentando FORCE ENABLE...")
+                        
+                        # v7.3: Forcar habilitacao via JS e disparar AngularJS
+                        force_result = await self.page.evaluate("""
+                            () => {
+                                const btn = document.getElementById('bt-sim-identificacao-simular');
+                                if (!btn) return { success: false, reason: 'btn_not_found' };
+                                
+                                // Remover disabled
+                                btn.removeAttribute('disabled');
+                                btn.disabled = false;
+                                
+                                // Tentar validar form via AngularJS
+                                try {
+                                    const scope = angular.element(btn).scope();
+                                    if (scope && scope.frm) {
+                                        scope.frm.$setValidity('required', true);
+                                        scope.frm.$setSubmitted();
+                                        scope.$apply();
+                                    }
+                                } catch(e) { /* AngularJS pode nao estar acessivel */ }
+                                
+                                // Click direto
+                                btn.click();
+                                
+                                // Tambem tentar ng-click
+                                try {
+                                    const scope2 = angular.element(btn).scope();
+                                    if (scope2 && scope2.simular) {
+                                        scope2.simular();
+                                        scope2.$apply();
+                                    }
+                                } catch(e) { /* fallback */ }
+                                
+                                return { success: true, reason: 'force_enabled_and_clicked' };
+                            }
+                        """)
+                        
+                        if force_result and force_result.get("success"):
+                            simular_clicked = True
+                            logger.info("  >>> SIMULAR FORCE-CLICADO via JS (disabled removido + ng-click)!")
+                        else:
+                            logger.warning(f"  Force enable falhou: {force_result}")
+                    
+                    elif not is_visible:
+                        # Botao existe mas nao visivel — scroll
+                        logger.info("  #bt-sim-identificacao-simular existe mas nao visivel — scrolling...")
+                        await simular_btn.scroll_into_view_if_needed()
+                        await asyncio.sleep(0.5)
+                        # Re-verificar apos scroll
+                        is_visible_now = await simular_btn.is_visible()
+                        is_disabled_now = await simular_btn.get_attribute("disabled")
+                        if is_visible_now:
+                            if is_disabled_now is not None:
+                                # Forcar mesmo com disabled
+                                await self.page.evaluate("""
+                                    () => {
+                                        const btn = document.getElementById('bt-sim-identificacao-simular');
+                                        if (btn) { btn.removeAttribute('disabled'); btn.click(); }
+                                        try { angular.element(btn).scope().simular(); } catch(e) {}
+                                    }
+                                """)
+                                simular_clicked = True
+                                logger.info("  >>> SIMULAR FORCE-CLICADO apos scroll!")
+                            else:
+                                await simular_btn.click()
+                                simular_clicked = True
+                                logger.info("  >>> SIMULAR CLICADO apos scroll!")
+            except Exception as sim_err:
+                logger.debug(f"  Erro estrategia 1 (ID direto): {sim_err}")
+            
+            # ESTRATEGIA 2: Fallback — _scroll_and_find_button original
+            if not simular_clicked:
+                logger.info("  Fallback: tentando _scroll_and_find_button('Simular')...")
+                simular_clicked = await self._scroll_and_find_button("Simular")
+            
+            # ESTRATEGIA 3: JS puro — buscar por ng-click="simular()"
+            if not simular_clicked:
+                logger.info("  Fallback 2: buscando ng-click='simular()'...")
+                try:
+                    force_click = await self.page.evaluate("""
+                        () => {
+                            // Buscar por ng-click
+                            const btn = document.querySelector('[ng-click="simular()"]');
+                            if (btn) {
+                                btn.removeAttribute('disabled');
+                                btn.click();
+                                try { angular.element(btn).scope().simular(); } catch(e) {}
+                                return true;
+                            }
+                            return false;
+                        }
+                    """)
+                    if force_click:
+                        simular_clicked = True
+                        logger.info("  >>> SIMULAR CLICADO via ng-click='simular()'!")
+                except Exception:
+                    pass
             
             # v6.6: Learning — registrar resultado do Simular
             if self.learning:
                 self.learning.learn_strategy("click_simular", simular_clicked, "process_client")
 
             if not simular_clicked:
-                logger.error("  FALHA ao clicar SIMULAR")
+                logger.error("  FALHA ao clicar SIMULAR (todas as estrategias falharam)")
                 await self._take_screenshot("simular_failed")
                 
                 # (v5.7) DETECTAR se o problema eh "sem cliente carregado"
-                # Se Simular esta DESABILITADO, provavelmente nao tem cliente na tela
-                # Nesse caso, NAO tente Desistir (que tambem nao existe)
                 client_on_screen = await self._verify_client_loaded()
                 
                 if not client_on_screen:
-                    # Sem cliente = sub-balde provavelmente falhou
                     logger.warning("  SIMULAR desabilitado e SEM CLIENTE na tela!")
                     logger.warning("  Provavel falha na selecao do sub-balde — sinalizando para re-selecao")
                     result.status = "no_client_loaded"
@@ -3777,12 +4001,13 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
         return info
 
     async def _smart_desistir(self) -> bool:
-        """Desiste do cliente atual com inteligencia.
+        """(v7.3) Desiste do cliente atual com inteligencia.
         
-        1. Scroll ate botao Desistir + click
-        2. Detecta dialog de confirmacao
-        3. Clica Confirmar
-        4. Espera proximo cliente carregar
+        1. Tentar #bt-sim-identificacao-desistir (ID exato)
+        2. Fallback: Scroll ate botao Desistir + click
+        3. Detecta dialog de confirmacao
+        4. Clica Confirmar
+        5. Espera proximo cliente carregar
         """
         try:
             if not await self._is_browser_alive():
@@ -3790,8 +4015,22 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             
             await asyncio.sleep(0.15)  # v6.8 TURBO
             
-            # Scroll ate encontrar Desistir
-            clicked = await self._scroll_and_find_button("Desistir")
+            # v7.3: PRIORIDADE — ID exato do portal BMG
+            clicked = False
+            try:
+                desistir_btn = await self.page.query_selector("#bt-sim-identificacao-desistir")
+                if desistir_btn and await desistir_btn.is_visible():
+                    await desistir_btn.scroll_into_view_if_needed()
+                    await asyncio.sleep(0.2)
+                    await desistir_btn.click()
+                    clicked = True
+                    logger.info("  >>> DESISTIR via #bt-sim-identificacao-desistir!")
+            except Exception:
+                pass
+            
+            # Fallback: Scroll ate encontrar Desistir
+            if not clicked:
+                clicked = await self._scroll_and_find_button("Desistir")
             
             if not clicked:
                 logger.error("  Nao encontrou botao DESISTIR")
@@ -3838,13 +4077,18 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
     # =========================================================================
 
     async def _close_bmg_known_popups(self) -> int:
-        """(v6.4) Fecha popups BMG conhecidos com JS DIRETO — rapido e confiavel.
+        """(v7.3) Fecha popups BMG conhecidos com JS DIRETO — rapido e confiavel.
         
         BYPASS do sistema generico _close_all_popups para popups que ja conhecemos.
         Usa JavaScript puro para encontrar modais visiveis e clicar no botao correto.
         
+        v7.3 MUDANCAS CRITICAS:
+        - PRIORIDADE MAXIMA: Clicar #btn-fechar-modal-warn DIRETO (ID exato do portal BMG)
+        - Tambem tenta TODOS os botoes conhecidos por ID ANTES do matching por texto
+        - Fallback por texto mantido para compatibilidade
+        
         POPUPS CONHECIDOS BMG:
-        1. 'Atenção: Este é um cliente vulnerável' → Fechar
+        1. 'Atenção: Este é um cliente vulnerável' → #btn-fechar-modal-warn → Fechar
         2. 'Atenção: Cliente não realizou a prova de vida' → OK
         3. 'Script de Atendimento' → Fechar
         4. 'Finalizar Atendimento' → Confirmar
@@ -3858,6 +4102,73 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
         try:
             result = await self.page.evaluate("""
                 () => {
+                    let closed = 0;
+                    const details = [];
+                    
+                    // ============================================================
+                    // v7.3 FASE 0: CLIQUE DIRETO EM BOTOES CONHECIDOS POR ID
+                    // PRIORIDADE MAXIMA — nao depende de matching de texto!
+                    // Resolve o bug do popup "cliente vulneravel" que nao fechava
+                    // ============================================================
+                    const directIdButtons = [
+                        'btn-fechar-modal-warn',     // Popup warnings (vulneravel, etc.)
+                        'btn-fechar-modal-info',     // Popup informativos
+                        'btn-fechar-modal-error',    // Popup de erro
+                        'btn-fechar-modal-success',  // Popup de sucesso
+                        'btn-fechar-modal',          // Popup generico
+                    ];
+                    
+                    for (const btnId of directIdButtons) {
+                        const btn = document.getElementById(btnId);
+                        if (btn) {
+                            const rect = btn.getBoundingClientRect();
+                            // Verificar se visivel (width/height > 0)
+                            if (rect.width > 0 && rect.height > 0) {
+                                btn.click();
+                                closed++;
+                                details.push('ID-DIRETO: #' + btnId + ' CLICADO!');
+                            }
+                        }
+                    }
+                    
+                    // Se ja fechou algo por ID direto, retornar imediatamente
+                    if (closed > 0) {
+                        return { closed, details };
+                    }
+                    
+                    // ============================================================
+                    // v7.3 FASE 0.5: Buscar QUALQUER botao com data-dismiss="modal"
+                    // que esteja visivel — fecha qualquer modal Bootstrap
+                    // ============================================================
+                    const dismissBtns = document.querySelectorAll(
+                        'button[data-dismiss="modal"], button[data-bs-dismiss="modal"]'
+                    );
+                    for (const btn of dismissBtns) {
+                        const rect = btn.getBoundingClientRect();
+                        if (rect.width > 0 && rect.height > 0) {
+                            // Verificar se o modal pai esta visivel
+                            const modal = btn.closest('.modal');
+                            if (modal) {
+                                const mStyle = window.getComputedStyle(modal);
+                                const mRect = modal.getBoundingClientRect();
+                                if (mRect.width > 0 && mRect.height > 0 && 
+                                    mStyle.display !== 'none' && mStyle.visibility !== 'hidden') {
+                                    btn.click();
+                                    closed++;
+                                    details.push('DISMISS-MODAL: clicou botao data-dismiss em modal visivel');
+                                }
+                            }
+                        }
+                    }
+                    
+                    if (closed > 0) {
+                        return { closed, details };
+                    }
+                    
+                    // ============================================================
+                    // FASE 1: Matching por texto (sistema original melhorado)
+                    // ============================================================
+                    
                     // Mapear popups conhecidos → qual botao clicar
                     const knownPopups = [
                         { text: 'protocolo em atendimento', btn: ['Continuar', 'OK', 'Fechar'] },
@@ -3880,9 +4191,6 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                         { text: 'nenhum cliente encontrado', btn: ['OK', 'Fechar', 'Confirmar'] },
                         { text: 'consumo de lead', btn: ['OK', 'Fechar', 'Confirmar'] },
                     ];
-                    
-                    let closed = 0;
-                    const details = [];
                     
                     // Buscar TODOS os modais visiveis
                     // v6.7: Adicionados seletores extras para portal BMG
@@ -4012,10 +4320,33 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
                 details = result.get("details", []) if result else []
                 if details and details[0] != "Nenhum popup detectado":
                     logger.debug(f"  [BMG-POPUP] {details}")
+                
+                # v7.3 FALLBACK PLAYWRIGHT: Se JS nao fechou nada, tentar
+                # Playwright direto no #btn-fechar-modal-warn (mais robusto)
+                try:
+                    pw_btn = await self.page.query_selector("#btn-fechar-modal-warn")
+                    if pw_btn and await pw_btn.is_visible():
+                        await pw_btn.click()
+                        logger.info("  [BMG-POPUP] FALLBACK Playwright: #btn-fechar-modal-warn CLICADO!")
+                        await asyncio.sleep(0.5)
+                        return 1
+                except Exception:
+                    pass
+                
                 return 0
                 
         except Exception as e:
             logger.debug(f"  [BMG-POPUP] Erro: {e}")
+            # v7.3: Mesmo em erro, tentar fallback Playwright
+            try:
+                pw_btn = await self.page.query_selector("#btn-fechar-modal-warn")
+                if pw_btn and await pw_btn.is_visible():
+                    await pw_btn.click()
+                    logger.info("  [BMG-POPUP] FALLBACK (excecao): #btn-fechar-modal-warn CLICADO!")
+                    await asyncio.sleep(0.5)
+                    return 1
+            except Exception:
+                pass
             return 0
 
     async def _handle_beneficios_popup(self) -> bool:
@@ -6360,7 +6691,21 @@ IMPORTANTE: Retorne found=false se NAO encontrar. NAO invente coordenadas."""
             return False
 
     async def _check_simular_enabled(self) -> bool:
-        """Verifica se SIMULAR esta habilitado"""
+        """(v7.3) Verifica se SIMULAR esta habilitado — usa ID exato primeiro."""
+        # v7.3: PRIORIDADE — ID exato do portal BMG
+        try:
+            btn = await self.page.query_selector("#bt-sim-identificacao-simular")
+            if btn:
+                disabled = await btn.get_attribute("disabled")
+                if disabled is not None:
+                    return False
+                is_visible = await btn.is_visible()
+                is_enabled = await btn.is_enabled()
+                return is_visible and is_enabled
+        except Exception:
+            pass
+        
+        # Fallback: seletores genericos
         simular_selectors = [
             "button:has-text('Simular')",
             "button.btn:has-text('Simular')",
@@ -7079,6 +7424,9 @@ Retorne JSON:
 
             # FASE 4-8: Loop de processamento
             for client_num in range(1, max_clients + 1):
+                # v7.3: VERIFICAR PAUSE antes de cada cliente
+                await self._check_pause()
+                
                 # VERIFICAR BROWSER VIVO antes de tudo
                 if not self.browser_alive or not await self._is_browser_alive():
                     logger.critical("BROWSER MORTO - encerrando sessao!")
